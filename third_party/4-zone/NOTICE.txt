@@ -1,0 +1,1 @@
+Keyboard report construction adapted into Rust from AFcoder10/4-Zone-Keyboard-RGB-Toolkit, revision 4e9a352a3144400b992ab308bb5f687bd4bab93c (GPL-3.0). The original keyboard.py is included in the source package. https://github.com/AFcoder10/4-Zone-Keyboard-RGB-Toolkit

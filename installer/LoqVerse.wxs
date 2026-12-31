@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Early Access LOQVerse 0.1" Language="1033" Version="$(var.Version)"
+           Manufacturer="LOQ-Verse" UpgradeCode="2B84A5B8-B7E4-436A-98F4-C3C28F63A482">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of LOQ-Verse is installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="LoqVerse.exe" SourceFile="target\release\loq-verse.exe"/>
+    <Property Id="ARPPRODUCTICON" Value="LoqVerse.exe"/>
+    <Property Id="ARPNOMODIFY" Value="1"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="AppDir" Name="LOQ-Verse">
+          <Component Id="Dashboard" Guid="*" Win64="yes">
+            <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="LOQ-Verse" Type="string" Value="&quot;[#DashboardExe]&quot; --tray" />
+            <File Id="DashboardExe" Source="target\release\loq-verse.exe" KeyPath="yes">
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Early Access LOQVerse 0.1" WorkingDirectory="AppDir" Advertise="yes" Icon="LoqVerse.exe" IconIndex="0"/>
+            </File>
+          </Component>
+          <Component Id="Helper" Guid="*" Win64="yes">
+            <File Id="HelperExe" Source="target\release\loq-verse-helper.exe" KeyPath="yes"/>
+            <ServiceInstall Id="HelperInstall" Name="LoqVerseHelper" DisplayName="LOQ-Verse Helper"
+              Description="Reads Lenovo temperature and thermal mode and handles mode selection for LOQ-Verse."
+              Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"/>
+            <ServiceControl Id="HelperControl" Name="LoqVerseHelper" Start="install" Stop="both" Remove="uninstall" Wait="yes"/>
+          </Component>
+          <Component Id="License" Guid="915EC1EC-E893-46D9-B624-7C23E2427F0F" Win64="yes"><File Source="THIRD_PARTY.md"/><File Source="COPYING" KeyPath="yes"/><File Source="third_party\4-zone\NOTICE.txt"/></Component><Component Id="Manrope" Guid="*" Win64="yes">
+            <File Source="fonts\manrope-OFL.txt" KeyPath="yes"/>
+          </Component>
+          <Component Id="Grotesk" Guid="*" Win64="yes">
+            <File Source="fonts\space-grotesk-OFL.txt" KeyPath="yes"/>
+          </Component>
+          <Directory Id="IconDir" Name="icons">
+            <Component Id="SystemIcons" Guid="AA92E6BE-E18D-4C39-990C-47BE9C0F1250" Win64="yes">
+              <File Source="assets\icons\balanced-airplane.svg"/>
+              <File Source="assets\icons\balanced-brightness.svg"/>
+              <File Source="assets\icons\balanced-camera.svg"/>
+              <File Source="assets\icons\balanced-keyboard.svg"/>
+              <File Source="assets\icons\balanced-lock.svg"/>
+              <File Source="assets\icons\balanced-microphone.svg"/>
+              <File Source="assets\icons\balanced-moon.svg"/>
+              <File Source="assets\icons\balanced-refresh144.svg"/>
+              <File Source="assets\icons\balanced-refresh60.svg"/>
+              <File Source="assets\icons\balanced-touchpad.svg"/>
+              <File Source="assets\icons\custom-airplane.svg"/>
+              <File Source="assets\icons\custom-brightness.svg"/>
+              <File Source="assets\icons\custom-camera.svg"/>
+              <File Source="assets\icons\custom-keyboard.svg"/>
+              <File Source="assets\icons\custom-lock.svg"/>
+              <File Source="assets\icons\custom-microphone.svg"/>
+              <File Source="assets\icons\custom-moon.svg"/>
+              <File Source="assets\icons\custom-refresh144.svg"/>
+              <File Source="assets\icons\custom-refresh60.svg"/>
+              <File Source="assets\icons\custom-touchpad.svg"/>
+              <File Source="assets\icons\performance-airplane.svg"/>
+              <File Source="assets\icons\performance-brightness.svg"/>
+              <File Source="assets\icons\performance-camera.svg"/>
+              <File Source="assets\icons\performance-keyboard.svg"/>
+              <File Source="assets\icons\performance-lock.svg"/>
+              <File Source="assets\icons\performance-microphone.svg"/>
+              <File Source="assets\icons\performance-moon.svg"/>
+              <File Source="assets\icons\performance-refresh144.svg"/>
+              <File Source="assets\icons\performance-refresh60.svg"/>
+              <File Source="assets\icons\performance-touchpad.svg"/>
+              <File Source="assets\icons\quiet-airplane.svg"/>
+              <File Source="assets\icons\quiet-brightness.svg"/>
+              <File Source="assets\icons\quiet-camera.svg"/>
+              <File Source="assets\icons\quiet-keyboard.svg"/>
+              <File Source="assets\icons\quiet-lock.svg"/>
+              <File Source="assets\icons\quiet-microphone.svg"/>
+              <File Source="assets\icons\quiet-moon.svg" KeyPath="yes"/>
+              <File Source="assets\icons\quiet-refresh144.svg"/>
+              <File Source="assets\icons\quiet-refresh60.svg"/>
+              <File Source="assets\icons\quiet-touchpad.svg"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Early Access LOQVerse 0.1" Level="1">
+      <ComponentRef Id="License"/><ComponentRef Id="Dashboard"/><ComponentRef Id="Helper"/>
+      <ComponentRef Id="Manrope"/><ComponentRef Id="Grotesk"/><ComponentRef Id="SystemIcons"/>
+    </Feature>
+    <CustomAction Id="RestoreHotkeys" FileKey="HelperExe" ExeCommand="--restore-lenovo-hotkeys" Execute="deferred" Impersonate="no" Return="check"/>
+    <InstallExecuteSequence>
+      <Custom Action="RestoreHotkeys" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
+
