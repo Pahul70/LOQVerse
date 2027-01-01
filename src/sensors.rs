@@ -466,12 +466,17 @@ pub mod win {
         let mut prev = None;
 
         loop {
-            if crate::tray::HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::tray::background() {
                 gpu = None;
                 gpu_enabled = false;
                 monitor.pause();
                 prev = None;
-                let (_, mode, _) = bridge.query(take());
+                let cmd = take();
+                let (_, mode, _) = bridge.query(if cmd == 0 {
+                    crate::lenovo::MODE_ONLY
+                } else {
+                    cmd
+                });
                 if let Some(m) = mode {
                     crate::popup::mode(m);
                 }
@@ -568,6 +573,7 @@ pub mod win {
                 }
             }
             let (temp, mode, failed) = bridge.query(take());
+            crate::voltage_ui::poll(|r| bridge.voltage(r));
             crate::tuning::poll(|request| bridge.tune(request));
             crate::tuning::poll_overlay(|action| bridge.overlay(action));
             s.mode = mode;
@@ -610,6 +616,10 @@ pub mod win {
                     wait(&mut bridge, deadline.saturating_sub(start.elapsed()));
                     if start.elapsed() >= deadline {
                         break;
+                    }
+                    if crate::voltage_ui::pending() {
+                        crate::voltage_ui::poll(|r| bridge.voltage(r));
+                        ctx.request_repaint();
                     }
                     if crate::tuning::has_pending() {
                         crate::tuning::poll(|request| bridge.tune(request));

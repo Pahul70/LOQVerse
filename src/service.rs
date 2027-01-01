@@ -336,6 +336,45 @@ fn serve(mut pipe: File) {
             let mut req = [0u8];
             while pipe.read_exact(&mut req).is_ok() {
                 let cmd = req[0];
+                if cmd == crate::uv_wire::COMMAND {
+                    let mut bytes = [0u8; 9];
+                    if pipe.read_exact(&mut bytes).is_err() {
+                        break;
+                    }
+                    let value = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                    let baseline = i32::from_le_bytes(bytes[5..9].try_into().unwrap());
+                    let state = if identified {
+                        let ready =
+                            last_write.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+                        if bytes[0] == 255 || ready {
+                            if bytes[0] != 255 {
+                                last_write = Some(Instant::now());
+                            }
+                            crate::undervolt::request(bytes[0], value, baseline)
+                        } else {
+                            crate::uv_wire::State {
+                                message: "Wait briefly before another voltage change.".into(),
+                                ..Default::default()
+                            }
+                        }
+                    } else {
+                        crate::uv_wire::State {
+                            message: "Compatible Lenovo LOQ hardware not detected.".into(),
+                            ..Default::default()
+                        }
+                    };
+                    let Ok(data) = serde_json::to_vec(&state) else {
+                        break;
+                    };
+                    if pipe
+                        .write_all(&(data.len() as u32).to_le_bytes())
+                        .and_then(|_| pipe.write_all(&data))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if cmd == 246 {
                     let [ac, platform] = meters.sample();
                     if pipe
@@ -394,9 +433,6 @@ fn serve(mut pipe: File) {
                             && lenovo::online() == Some(true)
                     };
                     let mut state;
-                    let driver = energy
-                        .get_or_init(|| identified.then(crate::energy::Energy::open).flatten())
-                        .as_ref();
                     let control = controls
                         .get_or_init(|| {
                             if !identified {
@@ -417,6 +453,12 @@ fn serve(mut pipe: File) {
                         })
                         .as_ref();
                     let snapshot = || {
+                        if index == crate::tune_wire::FANS_ONLY {
+                            return control.map(|c| c.fans()).unwrap_or_default();
+                        }
+                        let driver = energy
+                            .get_or_init(|| identified.then(crate::energy::Energy::open).flatten())
+                            .as_ref();
                         let mut s = control.map(|c| c.snapshot(writable())).unwrap_or_default();
                         if let Some(c) = control {
                             c.extras(&mut s.platform);
@@ -445,7 +487,8 @@ fn serve(mut pipe: File) {
                         s
                     };
                     state = snapshot();
-                    if index != 255 {
+                    if index != 255 && index != crate::tune_wire::FANS_ONLY {
+                        let driver = energy.get().and_then(Option::as_ref);
                         let ready =
                             last_write.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
                         let slot = index.checked_sub(crate::tune_wire::OFFSET).map(usize::from);
@@ -505,7 +548,7 @@ fn serve(mut pipe: File) {
                     continue;
                 }
                 let mut rejected = false;
-                if cmd != 0 && cmd != TEMP_ONLY {
+                if cmd != 0 && cmd != TEMP_ONLY && cmd != lenovo::MODE_ONLY {
                     if !MODES.contains(&cmd) {
                         break;
                     }
@@ -522,10 +565,13 @@ fn serve(mut pipe: File) {
                 } else {
                     modes.as_ref().and_then(Modes::read).unwrap_or(0)
                 };
-                let temp = cpu
-                    .as_ref()
-                    .and_then(Lenovo::temperature)
-                    .unwrap_or_default() as u8;
+                let temp = if cmd == lenovo::MODE_ONLY {
+                    0
+                } else {
+                    cpu.as_ref()
+                        .and_then(Lenovo::temperature)
+                        .unwrap_or_default() as u8
+                };
                 let key = KEY.swap(0, std::sync::atomic::Ordering::Relaxed);
                 if pipe
                     .write_all(&[temp, mode, (key << 1) | rejected as u8])

@@ -245,18 +245,22 @@ pub fn show(ui: &mut Ui, accent: Color32, stats: &crate::monitor::Stats) {
             ui.horizontal(|ui| {
                 let apply = ui.button("Apply to all plans").clicked();
                 if apply {
-                    crate::updates::match_brightness(v);
+                    crate::windows_settings::match_brightness(v);
                 }
                 if apply || ui.button("Cancel").clicked() {
                     ui.data_mut(|d| d.remove::<bool>(bid.with("all")));
                 }
             });
         }
-        ui.weak(*crate::updates::BRIGHTNESS.lock().unwrap());
+        ui.weak(*crate::windows_settings::BRIGHTNESS.lock().unwrap());
     }
     ui.horizontal(|ui| {
-        ui.hyperlink_to("Windows display settings", "ms-settings:display");
-        ui.hyperlink_to("HDR", "ms-settings:display-advancedcolor");
-        ui.hyperlink_to("Night light", "ms-settings:nightlight");
+        crate::windows_settings::settings_link(
+            ui,
+            "Windows display settings",
+            "ms-settings:display",
+        );
+        crate::windows_settings::settings_link(ui, "HDR", "ms-settings:display-advancedcolor");
+        crate::windows_settings::settings_link(ui, "Night light", "ms-settings:nightlight");
     });
 }

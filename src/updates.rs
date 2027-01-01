@@ -1,82 +1,24 @@
 use crate::settings::Settings;
 use eframe::egui::*;
-use std::{os::windows::process::CommandExt, process::Command, sync::Mutex};
-fn hidden(exe: &str) -> Command {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let mut c = Command::new(std::path::PathBuf::from(root).join("System32").join(exe));
-    c.creation_flags(0x08000000);
-    c
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const OFFICIAL: &str = "Pahul70/LOQVerse";
+const INSTALLED: &str = env!("CARGO_PKG_VERSION");
+const DAY: u64 = 86_400;
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
 }
-fn guid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, c)| {
-            if [8, 13, 18, 23].contains(&i) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-}
-pub fn sync(id: &str) {
-    if guid(id) {
-        let id = id.to_owned();
-        std::thread::spawn(move || {
-            let _ = hidden("powercfg.exe").args(["/setactive", &id]).status();
-        });
-    }
-}
-pub fn plans(ui: &mut Ui, plans: &mut [String; 4]) -> bool {
-    let id = Id::new("plans");
-    let list = ui
-        .data_mut(|d| d.get_temp::<Vec<(String, String)>>(id))
-        .unwrap_or_else(|| {
-            let list = hidden("powercfg.exe")
-                .arg("/list")
-                .output()
-                .ok()
-                .map(|v| {
-                    String::from_utf8_lossy(&v.stdout)
-                        .lines()
-                        .filter_map(|line| {
-                            let code = line.split_whitespace().find(|s| guid(s))?;
-                            Some((
-                                code.to_owned(),
-                                line.split_once('(')
-                                    .and_then(|(_, s)| s.rsplit_once(')'))
-                                    .map_or(code, |p| p.0)
-                                    .to_owned(),
-                            ))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            ui.data_mut(|d| d.insert_temp(id, list.clone()));
-            list
-        });
-    let mut changed = false;
-    for (label, p) in ["Quiet", "Balanced", "Performance", "Custom"]
-        .into_iter()
-        .zip(plans)
-    {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ComboBox::from_id_salt(label)
-                .selected_text(
-                    list.iter()
-                        .find(|(id, _)| id == p)
-                        .map_or("No change", |x| x.1.as_str()),
-                )
-                .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(p, String::new(), "No change").changed();
-                    for (code, n) in &list {
-                        changed |= ui.selectable_value(p, code.clone(), n).changed();
-                    }
-                });
-        });
-    }
-    changed
-}
-static RESULT: Mutex<(bool, String)> = Mutex::new((false, String::new()));
+
 fn valid(repo: &str) -> bool {
     repo.len() < 150
         && repo.split('/').count() == 2
@@ -87,186 +29,370 @@ fn valid(repo: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
 }
-pub fn check(s: &Settings, manual: bool) {
-    if !valid(&s.repo) || (!manual && s.days == 0) {
-        return;
-    }
-    let path = crate::monitor::folder().join("last-check");
-    if !manual
-        && path
-            .metadata()
-            .and_then(|m| m.modified())
+
+fn version(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
+}
+
+fn latest(bytes: &[u8], channel: u8) -> Result<Option<String>, &'static str> {
+    let releases: Vec<Release> =
+        serde_json::from_slice(bytes).map_err(|_| "GitHub returned an unreadable release list.")?;
+    Ok(releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter_map(|r| {
+            let v = version(&r.tag_name)?;
+            let preview = r.prerelease || !v.pre.is_empty();
+            let beta = v
+                .pre
+                .split(['.', '-'])
+                .any(|s| s.eq_ignore_ascii_case("beta"));
+            (!preview || channel == 2 || (channel == 1 && beta)).then_some((v, r.tag_name))
+        })
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
+        .map(|(_, tag)| tag))
+}
+
+fn newer(tag: &str) -> bool {
+    version(tag).is_some_and(|v| {
+        v.cmp_precedence(&Version::parse(INSTALLED).unwrap())
+            .is_gt()
+    })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Cache {
+    repo: String,
+    channel: u8,
+    checked: u64,
+    tag: Option<String>,
+    skipped: Option<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Cache {
+    fn load() -> Self {
+        fs::read(crate::monitor::folder().join("releases.json"))
             .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|t| t.as_secs() < 86400 * s.days as u64)
-    {
-        return;
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
-    let mut state = RESULT.lock().unwrap();
-    if state.0 {
-        return;
+
+    fn save(&self) {
+        let dir = crate::monitor::folder();
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(dir.join("releases.json"), bytes);
+        }
     }
-    *state = (true, "Checking GitHub…".into());
-    let repo = s.repo.clone();
-    let channel = s.channel;
-    std::thread::spawn(move || {
-        const RELEASES: &str = r#"
-$ErrorActionPreference = 'Stop'
-$url = "https://api.github.com/repos/" + $env:LOQ_RELEASE_REPO + "/releases"
-$releases = Invoke-RestMethod -TimeoutSec 12 -Uri $url -Headers @{'User-Agent'='LOQ-Verse'}
-foreach ($release in $releases) {
-    if (!$release.draft) {
-        Write-Output ("{0} {1}" -f $release.prerelease, $release.tag_name)
+
+    fn matches(&self, s: &Settings) -> bool {
+        self.repo == s.repo && self.channel == s.channel
+    }
+
+    fn available(&self) -> Option<&str> {
+        self.tag
+            .as_deref()
+            .filter(|tag| newer(tag) && self.skipped.as_deref() != Some(*tag))
+    }
+
+    fn delay(&self, days: u32, time: u64) -> Duration {
+        let age = time.checked_sub(self.checked).unwrap_or(u64::MAX);
+        Duration::from_secs((DAY * u64::from(days)).saturating_sub(age))
     }
 }
-"#;
-        let result = hidden(r"WindowsPowerShell\v1.0\powershell.exe")
-            .env("LOQ_RELEASE_REPO", &repo)
-            .args(["-NoProfile", "-NonInteractive", "-Command", RELEASES])
-            .output();
-        let message = match result {
-            Ok(o) if o.status.success() => {
-                let _ = std::fs::write(path, b"");
-                let text = String::from_utf8_lossy(&o.stdout);
-                let tag = text
-                    .lines()
-                    .filter_map(|l| l.split_once(' '))
-                    .find(|(pre, tag)| {
-                        *pre == "False" || channel == 2 || channel == 1 && tag.contains("beta")
-                    })
-                    .map(|v| v.1);
-                tag.map_or_else(
-                    || "No matching public releases.".into(),
-                    |tag| {
-                        format!(
-                            "Latest for {repo}   {tag}    /    Installed   {}",
-                            env!("CARGO_PKG_VERSION")
-                        )
-                    },
-                )
-            }
-            _ => "Could not check GitHub. Verify the repository and network.".into(),
-        };
-        *RESULT.lock().unwrap() = (false, message);
-    });
+
+type Response = Result<Option<String>, &'static str>;
+
+#[derive(Default)]
+pub struct Updates {
+    cache: Option<Cache>,
+    pending: Option<Receiver<Response>>,
+    next: Option<Instant>,
+    days: u32,
+    error: Option<&'static str>,
+    notice: Option<String>,
 }
-pub fn show(ui: &mut Ui, s: &mut Settings) -> bool {
-    ui.weak("GitHub releases  /  Checks are optional. Downloads open in your browser.");
-    let mut changed = ui
-        .add(
-            TextEdit::singleline(&mut s.repo)
-                .hint_text("owner/repository")
-                .char_limit(150),
-        )
-        .changed();
-    ui.horizontal_wrapped(|ui| {
-        for (v, label) in ["Stable", "Beta", "All releases"].iter().enumerate() {
-            changed |= ui
-                .selectable_value(&mut s.channel, v as u8, *label)
-                .changed();
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Check on launch");
-        for (n, label) in [(0, "Manual"), (1, "Daily"), (7, "Weekly")] {
-            changed |= ui.selectable_value(&mut s.days, n, label).changed();
-        }
-    });
-    if valid(&s.repo) {
-        ui.horizontal(|ui| {
-            if ui.button("Check now").clicked() {
-                check(s, true);
-            }
-            ui.hyperlink_to(
-                "View releases",
-                format!("https://github.com/{}/releases", s.repo),
-            );
+
+impl Updates {
+    fn start(&mut self, ctx: &Context, s: &Settings) {
+        let repo = s.repo.clone();
+        let channel = s.channel;
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        self.error = None;
+        std::thread::spawn(move || {
+            let response = crate::github::releases(&repo).and_then(|b| latest(&b, channel));
+            let _ = tx.send(response);
+            ctx.request_repaint();
         });
-        ui.label(&RESULT.lock().unwrap().1);
-    } else {
-        ui.weak("Set the public repository to enable updates.");
     }
-    changed
-}
-pub fn cli_path(add: bool) -> String {
-    let Ok(exe) = std::env::current_exe() else {
-        return "Cannot locate app.".into();
-    };
-    let Some(path) = exe.parent() else {
-        return "Cannot locate app.".into();
-    };
-    if std::env::var_os("ProgramFiles")
-        .map(|p| std::path::PathBuf::from(p).join("LOQ-Verse"))
-        .as_deref()
-        != Some(path)
-    {
-        return "Available in the installed version.".into();
+
+    fn poll(&mut self, ctx: &Context, s: &Settings) {
+        if self.cache.is_none() {
+            self.cache = Some(Cache::load());
+        }
+        let cache = self.cache.as_mut().unwrap();
+        if !cache.matches(s) {
+            *cache = Cache {
+                repo: s.repo.clone(),
+                channel: s.channel,
+                ..Cache::default()
+            };
+            self.pending = None;
+            self.error = None;
+            self.next = None;
+        }
+        let time = Instant::now();
+        if self.next.is_none() || self.days != s.days {
+            self.days = s.days;
+            self.next = Some(time + cache.delay(s.days, now()));
+            self.notice = if s.days == 0 {
+                None
+            } else {
+                cache.available().map(str::to_owned)
+            };
+        }
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Update check interrupted."),
+            };
+            self.pending = None;
+            match result {
+                Ok(tag) => {
+                    cache.checked = now();
+                    cache.tag = tag;
+                    cache.save();
+                    self.notice = cache.available().map(str::to_owned);
+                    self.next = Some(time + cache.delay(s.days, cache.checked));
+                }
+                Err(message) => {
+                    self.error = Some(message);
+                    self.next = Some(time + Duration::from_secs(3600));
+                }
+            }
+        }
+        if s.days > 0 && valid(&s.repo) && self.next.is_some_and(|t| time >= t) {
+            self.start(ctx, s);
+        }
     }
-    let result = hidden(r"WindowsPowerShell\v1.0\powershell.exe")
-        .env("LOQ_CLI_DIR", path)
-        .env("LOQ_ADD", if add { "1" } else { "0" })
-        .args([
-            "-NonInteractive",
-            "-NoProfile",
-            "-Command",
-            r#"
-$ErrorActionPreference='Stop'
-$old=[Environment]::GetEnvironmentVariable('Path','User')
-$parts=@($old -split ';' | Where-Object {$_ -ne $env:LOQ_CLI_DIR -and $_ -ne ''})
-if($env:LOQ_ADD -eq '1'){$parts+=$env:LOQ_CLI_DIR}
-[Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'User')
-"#,
-        ])
-        .status();
-    if result.is_ok_and(|s| s.success()) {
-        "User PATH updated.".into()
-    } else {
-        "Could not update PATH.".into()
+
+    pub fn banner(&mut self, ctx: &Context, s: &Settings, accent: Color32) {
+        self.poll(ctx, s);
+        let Some(tag) = self.notice.as_deref() else {
+            return;
+        };
+        let mut skip = false;
+        TopBottomPanel::top("release notice")
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(14, 16, 20))
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        accent,
+                        RichText::new(format!("LOQVerse {tag} is available")).strong(),
+                    );
+                    ui.separator();
+                    ui.hyperlink_to(
+                        "View release",
+                        format!("https://github.com/{}/releases/tag/{tag}", s.repo),
+                    );
+                    skip = ui.button("Skip this version").clicked();
+                });
+            });
+        if skip {
+            if let Some(cache) = &mut self.cache {
+                cache.skipped = self.notice.take();
+                cache.save();
+            }
+        }
     }
-}
-pub static BRIGHTNESS: Mutex<&'static str> = Mutex::new("");
-pub fn match_brightness(v: u8) {
-    if v > 100 {
-        return;
-    }
-    let mut msg = BRIGHTNESS.lock().unwrap();
-    if *msg == "Updating plans…" {
-        return;
-    }
-    *msg = "Updating plans…";
-    std::thread::spawn(move || {
-        let mut n = 0;
-        let mut failures = 0;
-        if let Ok(o) = hidden("powercfg.exe").arg("/list").output() {
-            for plan in String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .filter(|s| guid(s))
+
+    pub fn show(&mut self, ui: &mut Ui, s: &mut Settings) -> bool {
+        ui.label(format!("Installed build   {INSTALLED}"));
+        ui.weak("Checks public GitHub releases. Downloads open in your browser.");
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Release source");
+            if valid(&s.repo) {
+                ui.hyperlink_to(
+                    s.repo.as_str(),
+                    format!("https://github.com/{}/releases", s.repo),
+                );
+            }
+            if s.repo != OFFICIAL && ui.button("Use official source").clicked() {
+                s.repo = OFFICIAL.into();
+                changed = true;
+            }
+        });
+        ui.collapsing("Change repository", |ui| {
+            let key = ui.id().with("repository");
+            let mut draft = ui
+                .data_mut(|data| data.get_temp::<String>(key))
+                .unwrap_or_else(|| s.repo.clone());
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut draft)
+                            .hint_text("owner/repository")
+                            .char_limit(149),
+                    )
+                    .changed()
+                {
+                    ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                }
+                if ui
+                    .add_enabled(valid(&draft) && draft != s.repo, Button::new("Save source"))
+                    .clicked()
+                {
+                    s.repo = draft;
+                    ui.data_mut(|data| data.remove::<String>(key));
+                    changed = true;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (v, label) in ["Stable", "Beta", "All releases"].iter().enumerate() {
+                changed |= ui
+                    .selectable_value(&mut s.channel, v as u8, *label)
+                    .changed();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Check for updates");
+            for (n, label) in [(0, "Manual"), (1, "Daily"), (7, "Weekly")] {
+                changed |= ui.selectable_value(&mut s.days, n, label).changed();
+            }
+        });
+        if !valid(&s.repo) {
+            ui.weak("Invalid release source. Select the official repository.");
+        } else if !changed {
+            if ui
+                .add_enabled(self.pending.is_none(), Button::new("Check now"))
+                .clicked()
             {
-                for op in ["/setacvalueindex", "/setdcvalueindex"] {
-                    n += 1;
-                    if !hidden("powercfg.exe")
-                        .args([
-                            op,
-                            plan,
-                            "SUB_VIDEO",
-                            "aded5e82-b909-4619-9949-f5d71dac0bcb",
-                            &v.to_string(),
-                        ])
-                        .status()
-                        .is_ok_and(|s| s.success())
-                    {
-                        failures += 1;
+                self.start(ui.ctx(), s);
+            }
+            if self.pending.is_some() {
+                ui.weak("Checking GitHub…");
+            } else if let Some(message) = self.error {
+                ui.weak(message);
+            } else if let Some(cache) = self
+                .cache
+                .as_ref()
+                .filter(|c| c.checked > 0 && c.matches(s))
+            {
+                match &cache.tag {
+                    Some(tag) if newer(tag) => {
+                        ui.hyperlink_to(
+                            format!("Download {tag} from GitHub"),
+                            format!("https://github.com/{}/releases/tag/{tag}", s.repo),
+                        );
+                    }
+                    Some(_) => {
+                        ui.label("You're up to date.");
+                    }
+                    None => {
+                        ui.weak("No matching versioned releases yet.");
                     }
                 }
             }
         }
-        *BRIGHTNESS.lock().unwrap() = if n == 0 || n == failures {
-            "Windows did not accept the brightness settings."
-        } else if failures > 0 {
-            "Some plan settings were rejected."
-        } else {
-            crate::display::brightness(v);
-            "Brightness saved to all plans."
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FEED: &[u8] = br#"[
+        {"tag_name":"EarlyAcess","draft":false,"prerelease":false},
+        {"tag_name":"v9.0.0","draft":true,"prerelease":false},
+        {"tag_name":"v1.10.0","draft":false,"prerelease":false},
+        {"tag_name":"1.9.0","draft":false,"prerelease":false},
+        {"tag_name":"v2.0.0-beta.1","draft":false,"prerelease":false},
+        {"tag_name":"v2.0.0","draft":false,"prerelease":true}
+    ]"#;
+
+    #[test]
+    fn selects_highest_published_version_for_channel() {
+        assert_eq!(latest(FEED, 0).unwrap().as_deref(), Some("v1.10.0"));
+        assert_eq!(latest(FEED, 1).unwrap().as_deref(), Some("v2.0.0-beta.1"));
+        assert_eq!(latest(FEED, 2).unwrap().as_deref(), Some("v2.0.0"));
+        assert_eq!(latest(b"[]", 2).unwrap(), None);
+        assert!(latest(b"{}", 2).is_err());
+    }
+
+    #[test]
+    fn only_newer_releases_notify_and_skips_are_per_tag() {
+        assert!(!newer(&format!("v{INSTALLED}+build.2")));
+        assert!(!newer("0.0.1"));
+        assert!(!newer("v1.0.0/../bad"));
+        let mut c = Cache {
+            tag: Some("v99.0.0".into()),
+            ..Default::default()
         };
-    });
+        assert_eq!(c.available(), Some("v99.0.0"));
+        c.skipped = c.tag.clone();
+        assert!(c.available().is_none());
+        c.tag = Some("v99.0.1".into());
+        assert_eq!(c.available(), Some("v99.0.1"));
+    }
+
+    #[test]
+    fn checks_respect_interval_and_clock_changes() {
+        let c = Cache {
+            checked: 100,
+            ..Default::default()
+        };
+        assert_eq!(c.delay(1, 101).as_secs(), DAY - 1);
+        assert!(c.delay(7, 100 + DAY * 7).is_zero());
+        assert!(c.delay(1, 99).is_zero());
+        assert!(valid(OFFICIAL));
+        assert!(!valid("example.com/../bad"));
+    }
+
+    #[test]
+    fn renders_pending_notice_without_polling_again() {
+        let ctx = Context::default();
+        let s = Settings::default();
+        let mut updates = Updates {
+            cache: Some(Cache {
+                repo: s.repo.clone(),
+                channel: s.channel,
+                tag: Some("v99.1.0".into()),
+                checked: now(),
+                skipped: None,
+            }),
+            ..Default::default()
+        };
+        let output = ctx.run(RawInput::default(), |ctx| {
+            updates.banner(ctx, &s, Color32::WHITE);
+        });
+        assert!(!output.shapes.is_empty());
+        assert_eq!(updates.notice.as_deref(), Some("v99.1.0"));
+        assert!(updates.pending.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires public GitHub access"]
+    fn public_release_feed() {
+        let data = crate::github::releases(OFFICIAL).unwrap();
+        let tag = latest(&data, 2).unwrap();
+        println!("Latest public LOQVerse release: {tag:?}");
+        assert!(tag.is_some());
+    }
 }

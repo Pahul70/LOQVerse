@@ -2,6 +2,7 @@ use wmi::{COMLibrary, WMIConnection};
 pub const PIPE: &str = r"\\.\pipe\LoqVerse.v1";
 pub const MODES: [u8; 4] = [1, 2, 3, 255];
 pub const TEMP_ONLY: u8 = 254;
+pub const MODE_ONLY: u8 = 244;
 pub fn online() -> Option<bool> {
     use windows_sys::Win32::System::Power::GetSystemPowerStatus;
     unsafe {

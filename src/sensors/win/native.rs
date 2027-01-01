@@ -14,6 +14,27 @@ use wmi::COMLibrary;
 #[derive(Default)]
 pub(super) struct Bridge(Option<File>);
 impl Bridge {
+    pub fn voltage(
+        &mut self,
+        (domain, value, baseline): (u8, i32, i32),
+    ) -> Option<crate::uv_wire::State> {
+        let mut pipe = self.0.take()?;
+        let mut request = vec![crate::uv_wire::COMMAND, domain];
+        request.extend(value.to_le_bytes());
+        request.extend(baseline.to_le_bytes());
+        pipe.write_all(&request).ok()?;
+        let mut size = [0u8; 4];
+        pipe.read_exact(&mut size).ok()?;
+        let size = u32::from_le_bytes(size) as usize;
+        if !(1..=4096).contains(&size) {
+            return None;
+        }
+        let mut data = vec![0; size];
+        pipe.read_exact(&mut data).ok()?;
+        let state = serde_json::from_slice(&data).ok()?;
+        self.0 = Some(pipe);
+        Some(state)
+    }
     pub fn input(&mut self) -> Option<[Option<f32>; 2]> {
         let mut pipe = self.0.take()?;
         let mut bytes = [0; 8];
@@ -210,7 +231,7 @@ impl Drive {
 fn local_lenovo_temperature() {
     use super::Update;
     use std::time::{Duration, Instant};
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = std::sync::mpsc::channel();
     let worker =
         std::thread::spawn(move || super::worker(tx, Default::default(), Default::default()));
     let mut ticks = 0;

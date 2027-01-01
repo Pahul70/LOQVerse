@@ -21,13 +21,13 @@ fn temp(v: Option<f32>, f: bool) -> String {
 }
 fn card(ui: &mut Ui, title: &str, a: Color32, body: impl FnOnce(&mut Ui)) {
     Frame::NONE
-        .fill(Color32::from_black_alpha(82))
-        .stroke(Stroke::new(1_f32, Color32::from_white_alpha(23)))
-        .corner_radius(12.)
+        .fill(Color32::from_rgb(10, 12, 15))
+        .stroke(Stroke::new(1_f32, Color32::from_rgb(39, 43, 50)))
+        .corner_radius(4.)
         .inner_margin(15.)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(17.).color(a).strong());
+            crate::tuning::section(ui, title, a);
             ui.add_space(7.);
             body(ui);
         });
@@ -246,6 +246,14 @@ fn report(s: Sample, b: &Stats, t: &Snapshot, f: bool) -> Vec<(String, String)> 
             (format!("{n} temperature"), temp(s.metrics[i][1], f)),
             (format!("{n} watts"), number(s.metrics[i][2], " W")),
             (format!("Fan {}", i + 1), val(t.rpm[i], " rpm")),
+            (
+                format!("Fan {} source", i + 1),
+                if t.fan_source[i].is_empty() {
+                    "Unavailable".into()
+                } else {
+                    t.fan_source[i].clone()
+                },
+            ),
             (format!("Fan {} maximum", i + 1), val(t.max_rpm[i], " rpm")),
         ]);
     }
@@ -358,7 +366,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
             ui.spacing_mut().item_spacing = vec2(12., 7.);
             ui.visuals_mut().selection.bg_fill = a.gamma_multiply(0.4);
             ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new(section).size(32.).color(FG));
+                ui.heading(RichText::new(section).monospace().size(32.).color(FG));
                 if let Some(hw) = crate::sensors::win::IDENTITY.get() {
                     ui.colored_label(DIM, &hw.model);
                 }
@@ -398,7 +406,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                         ui.weak("Polling can keep a discrete GPU awake. Turn it off to let Windows manage idle power.");
 
                         if !demo {
-                            ui.hyperlink_to("Graphics preferences", "ms-settings:display-advancedgraphics");
+                            crate::windows_settings::settings_link(ui, "Graphics preferences", "ms-settings:display-advancedgraphics");
                         }
                     });
                 }
@@ -412,10 +420,13 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                     }
                 }
                 Page::Keyboard => {
+                    crate::keyboard::white_preview(ui,t.platform.controls[3],t.platform.white_max);
+                    ui.add_space(16.);
                     card(ui, "Keyboard backlight", a, |ui| {
                         if t.platform.controls[3].is_some() {
                             let names = ["Off", "Low", "High", "Maximum"];
                             control(ui, &t, 3, "White backlight", &names[..=(t.platform.white_max.clamp(1, 3) as usize)], enabled);
+                            ui.weak("Single zone · White backlight across the keyboard");
                         } else {
                             ui.weak("No supported lighting controller reported. Try Fn + Space for firmware lighting.");
                         }
@@ -485,7 +496,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                         ui.weak("No compatible charging or startup controls reported.");
                     }
                     if !demo {
-                        ui.hyperlink_to("Windows power & battery", "ms-settings:powersleep");
+                        crate::windows_settings::settings_link(ui, "Windows power & battery", "ms-settings:powersleep");
                     }
                 });
             }

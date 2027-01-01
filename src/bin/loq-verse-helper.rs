@@ -23,6 +23,12 @@ mod service;
 #[cfg(windows)]
 #[path = "../tune_wire.rs"]
 mod tune_wire;
+#[cfg(windows)]
+#[path = "../undervolt.rs"]
+mod undervolt;
+#[cfg(windows)]
+#[path = "../uv_wire.rs"]
+mod uv_wire;
 fn main() {
     #[cfg(windows)]
     if std::env::args().any(|arg| arg == "--restore-lenovo-hotkeys") {

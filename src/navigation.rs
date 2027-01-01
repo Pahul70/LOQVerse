@@ -12,6 +12,7 @@ pub enum Page {
     Battery,
     Diagnostics,
     Settings,
+    Cpu,
 }
 #[derive(Default)]
 pub struct Navigation {
@@ -34,41 +35,47 @@ impl Navigation {
         let k = (w / 160.).clamp(0.78, 1.16);
         let panel = Rect::from_min_size(r.min, vec2(w, r.height()));
         let p = ui.painter().clone();
-        p.rect_filled(panel, 0., Color32::from_gray(14));
+        p.rect_filled(panel, 0., Color32::from_rgb(7, 8, 10));
         p.vline(
             panel.right(),
             panel.y_range(),
             Stroke::new(1_f32, Color32::from_gray(35)),
         );
         let at = |x: f32, y: f32| r.min + vec2(x, y) * k;
+        p.add(Shape::convex_polygon(
+            vec![at(13., 45.), at(19., 29.), at(26., 29.), at(20., 45.)],
+            accent,
+            Stroke::NONE,
+        ));
         p.text(
-            at(17., 37.),
+            at(32., 37.),
             Align2::LEFT_CENTER,
             "LOQVerse",
             FontId::monospace(22. * k),
             FG,
         );
         p.text(
-            at(18., 58.),
+            at(33., 58.),
             Align2::LEFT_CENTER,
-            "EARLY ACCESS   0.1",
+            "EARLY ACCESS   0.2",
             FontId::monospace(10.5 * k),
             accent,
         );
         for (i, (page, label)) in [
             (Page::Home, "Home"),
-            (Page::Keyboard, "Keyboard"),
-            (Page::Tuning, "Power & fans"),
             (Page::Dashboard, "Dashboard"),
-            (Page::Display, "Display"),
+            (Page::Tuning, "Power & fans"),
+            (Page::Keyboard, "Keyboard"),
             (Page::Battery, "Battery"),
+            (Page::Display, "Display"),
             (Page::Diagnostics, "Diagnostics"),
             (Page::Settings, "Settings"),
+            (Page::Cpu, "CPU Undervolting"),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 96. + i as f32 * 43_f32.min((r.height() / k - 163.) / 7.);
+            let y = 96. + i as f32 * 43_f32.min((r.height() / k - 163.) / 8.);
             let row = Rect::from_min_max(
                 at(8., y - 17.),
                 pos2(panel.right() - 8. * k, at(0., y + 17.).y),
@@ -93,10 +100,10 @@ impl Navigation {
             if t + h > 0. {
                 p.rect_filled(
                     row,
-                    7. * k,
-                    Color32::from_white_alpha((9. * h + 15. * t) as u8),
+                    3. * k,
+                    Color32::from_white_alpha((9. * h + 6. * t) as u8),
                 );
-                p.rect_filled(row, 7. * k, accent.gamma_multiply(t * 0.075));
+                p.rect_filled(row, 3. * k, accent.gamma_multiply(t * 0.048));
                 if t > 0. {
                     p.rect_filled(
                         Rect::from_center_size(
@@ -121,7 +128,7 @@ impl Navigation {
                     (-5., 5.),
                     (-5., 0.),
                 ],
-                Page::Tuning => &[
+                Page::Cpu | Page::Tuning => &[
                     (2., -7.),
                     (-5., 1.),
                     (0., 1.),
@@ -202,7 +209,7 @@ impl Navigation {
                 at(44., y),
                 Align2::LEFT_CENTER,
                 label,
-                FontId::proportional(14. * k),
+                FontId::proportional(if page == Page::Cpu { 11.5 * k } else { 14. * k }),
                 if active { FG } else { DIM },
             );
         }

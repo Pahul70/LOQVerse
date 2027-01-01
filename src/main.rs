@@ -1,8 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod chassis;
 mod clocks;
+mod cpu;
 mod display;
+mod github;
 mod graphics;
+mod home;
 mod hwinfo;
 mod keyboard;
 #[cfg(windows)]
@@ -16,15 +19,18 @@ mod osd;
 mod panels;
 #[cfg(windows)]
 mod popup;
+mod sensors;
 mod settings;
 mod shortcuts;
-mod updates;
-
-mod sensors;
 #[cfg(windows)]
 mod tray;
 mod tune_wire;
 mod tuning;
+mod updates;
+#[allow(dead_code)] // Encoding helpers are also compiled by the separate privileged binary.
+mod uv_wire;
+mod voltage_ui;
+mod windows_settings;
 use eframe::egui::{self as eg, *};
 use sensors::{Sample, Update};
 use std::{
@@ -38,7 +44,7 @@ const COLORS: [[u8; 3]; 4] = [
     [255, 48, 56],
     [231, 87, 255],
 ];
-const XS: [f32; 4] = [464., 588., 750., 898.];
+const XS: [f32; 4] = [260., 540., 820., 1100.];
 const FG: Color32 = Color32::from_rgb(248, 248, 251);
 const DIM: Color32 = Color32::from_rgb(165, 165, 176);
 fn smooth(x: f32) -> f32 {
@@ -121,6 +127,7 @@ struct Desk {
     keyboard: keyboard::Keyboard,
     nav: navigation::Navigation,
     settings: settings::Settings,
+    updates: updates::Updates,
     applied_top: bool,
     applied_layout: (bool, bool),
     restored: bool,
@@ -185,6 +192,7 @@ impl Desk {
                 },
             },
             settings,
+            updates: Default::default(),
             applied_layout: (false, false),
             restored: false,
             graph: Default::default(),
@@ -227,6 +235,12 @@ impl Desk {
     }
     fn draw(&mut self, ctx: &Context, ui: &mut Ui) {
         let preview = self.rx.is_none();
+        if !preview && tray::background() {
+            tuning::visible(false, false);
+            tuning::overlay_visible(false);
+            self.keyboard.suspend_preview();
+            return;
+        }
         if !preview {
             if let Some(p) = shortcuts::take_page() {
                 self.nav.current = p;
@@ -335,7 +349,7 @@ impl Desk {
             && self.settings.last_mode != s.mode
         {
             if self.settings.sync {
-                updates::sync(&self.settings.plans[s.mode.unwrap()]);
+                windows_settings::sync(&self.settings.plans[s.mode.unwrap()]);
             }
             self.settings.last_mode = s.mode;
             if self.settings.remember {
@@ -407,7 +421,6 @@ impl Desk {
                     });
                 },
             );
-            ctx.request_repaint_of(ViewportId::from_hash_of("live osd"));
         }
         if self.applied_top != self.settings.always_on_top {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
@@ -421,7 +434,7 @@ impl Desk {
         }
         #[cfg(windows)]
         if !preview && tray::HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
-            tuning::visible(false);
+            tuning::visible(false, false);
             tuning::overlay_visible(false);
             return;
         }
@@ -434,7 +447,8 @@ impl Desk {
             accent,
             matches!(
                 self.nav.current,
-                navigation::Page::Tuning
+                navigation::Page::Cpu
+                    | navigation::Page::Tuning
                     | navigation::Page::Settings
                     | navigation::Page::Battery
                     | navigation::Page::Display
@@ -483,11 +497,8 @@ impl Desk {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         let ui = &mut body;
-        let rect = content;
-        let sx = rect.width() / 1360.;
-        let sy = rect.height() / 850.;
-        let k = sx.min(sy);
-        let base = rect.min;
+        ui.set_clip_rect(content);
+        tuning::style(ui, accent, self.settings.reduced);
         use navigation::Page;
         let rgb = preview || monitor::RGB.get() == Some(&true);
         let page = crate::smooth(ctx.animate_bool_with_time(
@@ -512,12 +523,12 @@ impl Desk {
             std::sync::atomic::Ordering::Relaxed,
         );
         tuning::visible(
-            !preview
-                && (self.settings.share
-                    || !matches!(self.nav.current, Page::Home | Page::Keyboard)
-                    || (!rgb && self.nav.current == Page::Keyboard)),
+            !preview && (self.settings.share || self.nav.current != Page::Keyboard || !rgb),
+            self.nav.current == Page::Home && !self.settings.share,
         );
-        tuning::overlay_visible(!preview && self.nav.current == Page::Settings);
+        tuning::overlay_visible(
+            !preview && self.nav.current == Page::Settings && self.settings.system_tab(ctx),
+        );
         if rgb && self.nav.current == Page::Keyboard || page > 0. {
             return;
         }
@@ -527,8 +538,14 @@ impl Desk {
             }
             return;
         }
+        if self.nav.current == Page::Cpu {
+            if cpu::show(ui, preview, accent) {
+                self.nav.current = Page::Tuning;
+            }
+            return;
+        }
         if self.nav.current == Page::Settings {
-            if self.settings.show(ui, preview, accent) {
+            if self.settings.show(ui, preview, accent, &mut self.updates) {
                 self.nav.current = Page::Diagnostics;
             }
             return;
@@ -537,353 +554,7 @@ impl Desk {
             panels::show(ui, self.nav.current, s, &mut self.settings, accent, preview);
             return;
         }
-        let mut hover = None;
-        for (i, x) in XS.iter().enumerate() {
-            let r = ui
-                .interact(
-                    Rect::from_center_size(
-                        base + vec2(680. * sx + (*x - 680.) * k, 234. * sy),
-                        vec2([98., 126., 172., 114.][i], 52.) * k,
-                    ),
-                    Id::new(i),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if preview {
-                    "Visual preview only. Laptop settings stay unchanged."
-                } else if s.mode.is_none() {
-                    "Lenovo mode control requires the installed helper and compatible firmware."
-                } else if i >= 2 && s.online != Some(true) {
-                    "Connect AC power to use this mode."
-                } else {
-                    "Switch the laptop's Lenovo thermal mode."
-                });
-            if r.hovered() {
-                hover = Some(i)
-            }
-            if r.clicked() {
-                self.select_mode(i, t, preview, s);
-                ctx.request_repaint();
-            }
-        }
-        let (rgb, mark, angle, shake, progress) = self.motion.frame(anim_t);
-        let a = self
-            .settings
-            .accent(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-        if progress < 1. {
-            ctx.request_repaint_after(Duration::from_millis(16))
-        }
-        let m = self.motion.mode;
-        let amp = shake * [1.2, 1.2, 2.9, 3.6][m];
-        let wave =
-            |o: f32| 0.64 * (t as f32 * 52. + o).sin() + 0.36 * (t as f32 * 81. + 3. * o).sin();
-        let origin = base + vec2(wave(1.), 0.67 * wave(4.)) * amp * k;
-        let at = |x, y| origin + vec2(x * sx, y * sy);
-        let mode_x = |x: f32| 680. + (x - 680.) * k / sx;
-        if s.online == Some(true) && s.input.is_none() {
-            ui.interact(Rect::from_min_size(at(732.,694.),vec2(552.*sx,115.*sy)),Id::new("ac_info"),Sense::hover())
-                .on_hover_text("Windows detects AC power but has no valid input wattage. Battery rate and component power measure different things.");
-        }
-        let p = ui.painter().clone();
-
-        let text = |x: f32, y: f32, label: &str, size: f32, c: Color32, align: Align2| {
-            let jitter = if m == 3 {
-                vec2(wave(x), wave(y)) * shake * 1.4 * k
-            } else {
-                Vec2::ZERO
-            };
-            p.text(
-                at(x, y) + jitter,
-                align,
-                label,
-                if size >= 27. {
-                    FontId::monospace(size * k)
-                } else {
-                    FontId::proportional(size * k)
-                },
-                c,
-            )
-        };
-        let l = Align2::LEFT_CENTER;
-        let r = Align2::RIGHT_CENTER;
-        let bar = |x, y, w, h, rad: f32, c| {
-            p.rect_filled(
-                Rect::from_min_size(at(x, y), vec2(w * sx, h * sy)),
-                rad * k,
-                c,
-            );
-        };
-        let center = at(680., 124.);
-        let pulse = (progress * TAU / 2.).sin();
-        for (width, height, alpha) in [
-            (654. + pulse * 65., 301., 0.79),
-            (112. + 40. * pulse, 112. + 40. * pulse, 0.72),
-        ] {
-            let mut mesh = Mesh::default();
-            for i in 0..=40 {
-                let f = i as f32 / 40.;
-                for j in 0..=64 {
-                    let v = Vec2::angled(j as f32 * TAU / 64.);
-                    mesh.colored_vertex(
-                        center + v * vec2(width, height) * f * k,
-                        a.gamma_multiply(alpha * (1. - f).powf(4.1)),
-                    );
-                    if i > 0 && j > 0 {
-                        let n = i * 65 + j;
-                        mesh.add_triangle(n - 66, n - 65, n);
-                        mesh.add_triangle(n - 66, n, n - 1);
-                    }
-                }
-            }
-            p.add(mesh);
-        }
-        p.circle_filled(center, 51. * k, Color32::from_gray(10));
-        for segment in 0..3 {
-            let pts: Vec<_> = (0..=48)
-                .map(|i| {
-                    center
-                        + Vec2::angled(
-                            angle
-                                + TAU * (segment as f32 + 0.75) / 3.
-                                + 0.075
-                                + i as f32 * (TAU / 3. - 0.15) / 48.,
-                        ) * 41.
-                            * k
-                })
-                .collect();
-            for (w, c) in [
-                (18., a.gamma_multiply(0.22)),
-                (13., a),
-                (10., Color32::from_white_alpha(65)),
-            ] {
-                p.add(Shape::line(pts.clone(), Stroke::new(w * k, c)));
-            }
-        }
-        chassis::draw(
-            &p,
-            Rect::from_min_max(at(1010., 78.), at(1295., 276.)),
-            a,
-            self.settings.laptop_wallpaper,
-        );
-        text(74. * k / sx, 45. * k / sy, "LOQVerse", 31., FG, l);
-        let labels = if preview {
-            ["15IRX9", "Intel Core i5-13450HX", "NVIDIA RTX 4050"]
-        } else {
-            #[cfg(windows)]
-            {
-                sensors::win::IDENTITY
-                    .get()
-                    .map(|id| [id.model.as_str(), id.cpu.as_str(), id.gpu.as_str()])
-                    .unwrap_or(["Detecting…", "Detecting…", "Detecting…"])
-            }
-            #[cfg(not(windows))]
-            {
-                ["—"; 3]
-            }
-        };
-        text(253. * k / sx, 47. * k / sy, labels[0], 18., DIM, l);
-        text(
-            1284.,
-            46.,
-            if preview {
-                "Demo data   /   Visual modes"
-            } else if s.mode.is_none() {
-                "Live   /   Mode unavailable"
-            } else if self.pending.is_some() {
-                "Live   /   Switching mode"
-            } else if t < self.failed_until {
-                "Live   /   Mode change declined"
-            } else {
-                "Live   /   Lenovo modes"
-            },
-            16.,
-            DIM,
-            r,
-        );
-        for (i, name) in ["Quiet", "Balanced", "Performance", "Custom"]
-            .iter()
-            .enumerate()
-        {
-            text(
-                mode_x(XS[i]),
-                232.,
-                name,
-                20.,
-                if (m == i && (preview || s.mode.is_some())) || hover == Some(i) {
-                    FG
-                } else {
-                    DIM
-                },
-                Align2::CENTER_CENTER,
-            );
-        }
-        if preview || s.mode.is_some() {
-            bar(mode_x(mark - 15.), 254., 30. * k / sx, 3., 1.5, a);
-        }
-        let line = Color32::from_gray(36);
-        bar(680., 314., 1., 318., 0., line);
-        bar(76., 666., 1208., 1., 0., line);
-        for row in 0..2 {
-            let x = 76. + 656. * row as f32;
-            text(x, 327., ["CPU", "GPU"][row], 27., FG, l);
-            text(
-                x + 552.,
-                329.,
-                labels[row + 1],
-                (750. / labels[row + 1].chars().count().max(1) as f32).min(17.),
-                DIM,
-                r,
-            );
-            for j in 0..3 {
-                let u = x + [0., 201., 390.][j];
-                let v = s.metrics[row][j].map(|v| {
-                    if j == 1 && self.settings.fahrenheit {
-                        v * 1.8 + 32.
-                    } else {
-                        v
-                    }
-                });
-                let num = v
-                    .map(|v| {
-                        if j == 2 {
-                            format!("{v:.1}")
-                        } else {
-                            format!("{v:.0}")
-                        }
-                    })
-                    .unwrap_or("--".into());
-                let bounds = text(u, 410., &num, if j == 2 { 48. } else { 60. }, FG, l);
-                text(
-                    (bounds.right() - origin.x) / sx + 5.,
-                    419.,
-                    [
-                        "%",
-                        if self.settings.fahrenheit {
-                            "°F"
-                        } else {
-                            "°C"
-                        },
-                        "W",
-                    ][j],
-                    24.,
-                    a,
-                    l,
-                );
-                text(u, 467., ["Usage", "Temperature", "Power"][j], 17., DIM, l);
-            }
-            for j in 0..4 {
-                bar(
-                    x,
-                    605. - 30. * j as f32,
-                    552.,
-                    1.,
-                    0.,
-                    Color32::from_gray(21),
-                );
-            }
-            let mut last = None;
-            for (n, item) in (if preview { &self.data } else { &self.graph })
-                .iter()
-                .rev()
-                .enumerate()
-            {
-                let point = item.metrics[row][0]
-                    .map(|v| at(x + 552. - 9.2 * n as f32, 605. - v.clamp(0., 100.)));
-                if let Some(b) = point {
-                    if n == 0 {
-                        p.circle_filled(b, 4. * k, a);
-                    }
-                    if let Some(prev) = last {
-                        let mut fill = Mesh::default();
-                        for v in [b, prev] {
-                            fill.colored_vertex(v, a.gamma_multiply(0.22));
-                            fill.colored_vertex(pos2(v.x, at(x, 605.).y), Color32::TRANSPARENT);
-                        }
-                        fill.add_triangle(0, 1, 2);
-                        fill.add_triangle(1, 2, 3);
-                        p.add(fill);
-                        p.line_segment([b, prev], Stroke::new(2. * k, a));
-                    }
-                }
-                last = point;
-            }
-            text(
-                x,
-                627.,
-                &format!(
-                    "{}s",
-                    if preview {
-                        60
-                    } else {
-                        60 * self.settings.interval * self.settings.graph
-                    }
-                ),
-                14.,
-                DIM,
-                l,
-            );
-            text(x + 552., 627., "Now", 14., DIM, r);
-        }
-        text(76., 716., "System drive", 22., FG, l);
-        text(
-            628.,
-            716.,
-            &s.temp
-                .map(|v| {
-                    if self.settings.fahrenheit {
-                        format!("{:.0}°F", v * 1.8 + 32.)
-                    } else {
-                        format!("{v:.0}°C")
-                    }
-                })
-                .unwrap_or_else(|| {
-                    if self.settings.fahrenheit {
-                        "-- °F".into()
-                    } else {
-                        "-- °C".into()
-                    }
-                }),
-            21.,
-            FG,
-            r,
-        );
-        bar(76., 751., 552., 6., 3., line);
-        if let Some((used, free)) = s.disk {
-            bar(76., 751., 552. * used / (used + free), 6., 3., a);
-            text(76., 792., &format!("{used:.0} GiB used"), 17., FG, l);
-            text(628., 792., &format!("{free:.0} GiB free"), 17., DIM, r);
-        } else {
-            text(76., 792., "-- GiB used", 17., FG, l);
-            text(628., 792., "-- GiB free", 17., DIM, r);
-        }
-        text(732., 716., "Charger input", 22., FG, l);
-        text(
-            732.,
-            784.,
-            if s.input.is_some() {
-                "Total power draw"
-            } else if s.online == Some(true) {
-                "AC connected  /  Watts unavailable"
-            } else if s.online == Some(false) {
-                "On battery"
-            } else {
-                "Sensor unavailable"
-            },
-            17.,
-            DIM,
-            l,
-        );
-        text(
-            1241.,
-            758.,
-            &s.input
-                .map(|v| format!("{v:.1}"))
-                .unwrap_or_else(|| "--".into()),
-            62.,
-            FG,
-            r,
-        );
-        text(1251., 770., "W", 28., a, l);
+        self.home(ui, s, preview, t, anim_t, accent);
     }
 }
 impl eframe::App for Desk {
@@ -912,6 +583,11 @@ impl eframe::App for Desk {
         }
         if self.rx.is_some() {
             graphics::restart(ctx);
+            if !tray::background() {
+                let [r, g, b] = COLORS[self.motion.mode];
+                let accent = self.settings.accent(Color32::from_rgb(r, g, b));
+                self.updates.banner(ctx, &self.settings, accent);
+            }
         }
         eg::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
@@ -929,6 +605,16 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    let _instance = match tray::acquire(demo) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            if !demo {
+                tray::existing();
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(eframe::Error::AppCreation(Box::new(e))),
+    };
     if !demo && tray::existing() {
         return Ok(());
     }
@@ -939,7 +625,6 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         popup::ENABLED.store(settings.mode_popup, std::sync::atomic::Ordering::Relaxed);
-        updates::check(&settings, false);
         popup::start();
     }
     let mut opts = eframe::NativeOptions {
@@ -959,7 +644,7 @@ fn main() -> eframe::Result {
         }
     }
     eframe::run_native(
-        "Early Access LOQVerse 0.1",
+        "Early Access LOQVerse 0.2",
         opts,
         Box::new(move |cc| Ok(Box::new(Desk::new(&cc.egui_ctx, demo)))),
     )
@@ -1014,7 +699,7 @@ mod tests {
             let mut app = Desk::new(&ctx, true);
             let size = vec2(1920., 960.) / scale;
             let rail = navigation::width(Rect::from_min_size(Pos2::ZERO, size));
-            let k = ((size.x - rail) / 1360.).min(size.y / 850.);
+
             app.nav.current = navigation::Page::Home;
             let mut time = 0.;
             let mut render = |app: &mut Desk, events| {
@@ -1040,8 +725,8 @@ mod tests {
             render(&mut app, vec![]);
             for mode in [2, 0, 3, 1, 0, 2, 3, 3] {
                 let pos = pos2(
-                    (size.x + rail) / 2. + (XS[mode] - 680.) * k,
-                    234. * size.y / 850.,
+                    rail + (size.x - rail) * (260. + 280. * mode as f32) / 1360.,
+                    581. * size.y / 850.,
                 );
                 let start = app.motion.start;
                 let same = app.motion.mode == mode;
@@ -1106,12 +791,12 @@ mod tests {
                 frame(app, vec![]);
             }
         };
-        click(&mut app, 80., 160.);
+        click(&mut app, 80., 260.);
         assert!(app.nav.current == navigation::Page::Keyboard);
         click(&mut app, 80., 110.);
         assert!(app.nav.current == navigation::Page::Home);
         assert_eq!(app.data.len(), 61);
-        click(&mut app, 966., 234.);
+        click(&mut app, 1138., 581.);
         assert_eq!(app.motion.mode, 3);
     }
     #[test]

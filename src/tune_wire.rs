@@ -1,3 +1,4 @@
+pub const FANS_ONLY: u8 = 254;
 pub const CMD: u8 = 251;
 pub const IDS: [i32; 10] = [
     0x0102ff00, 0x0101ff00, 0x0107ff00, 0x0106ff00, 0x0104ff00, 0x0202ff00, 0x0201ff00, 0x020bff00,
@@ -24,6 +25,8 @@ impl Limit {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub limits: [Option<Limit>; IDS.len()],
+    #[serde(default)]
+    pub fan_source: [String; 2],
     pub rpm: [Option<i32>; 2],
     #[serde(default)]
     pub max_rpm: [Option<i32>; 2],

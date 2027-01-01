@@ -14,7 +14,8 @@ try {
     $manifest = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json)
     if ($LASTEXITCODE) { throw 'Cannot read the locked package version' }
     $version = $manifest.packages[0].version
-    $releaseName = "Early-Access-LOQVerse-0.1-x64"
+    $releaseName = "Early-Access-LOQVerse-0.2-x64"
+    if ((Get-FileHash 'third_party\pawnio\IntelMSR.bin' -Algorithm SHA256).Hash -ne '30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12') { throw 'Pinned PawnIO module hash mismatch' }
     cargo test --locked
     if ($LASTEXITCODE) { throw 'Tests failed' }
     cargo build --release --locked --bins
@@ -29,9 +30,9 @@ try {
         throw 'WiX download did not match the pinned release'
     }
     Expand-Archive $zip target\wix -Force
-    & target\wix\candle.exe -nologo -arch x64 "-dVersion=$version" -out target\LoqVerse.wixobj installer\LoqVerse.wxs
+    & target\wix\candle.exe -nologo -arch x64 -ext target\wix\WixUtilExtension.dll "-dVersion=$version" -out target\LoqVerse.wixobj installer\LoqVerse.wxs
     if ($LASTEXITCODE) { throw 'WiX compilation failed' }
-    & target\wix\light.exe -nologo -spdb -out "target\release\$releaseName.msi" target\LoqVerse.wixobj
+    & target\wix\light.exe -nologo -spdb -ext target\wix\WixUtilExtension.dll -out "target\release\$releaseName.msi" target\LoqVerse.wixobj
     if ($LASTEXITCODE) { throw 'WiX linking failed' }
     $name = "$releaseName.msi"
     Set-ReleaseSignature "target\release\$name"

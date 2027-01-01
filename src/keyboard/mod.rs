@@ -88,7 +88,7 @@ impl Layout {
             .interact(r, Id::new(("kb", x as i32, y as i32, s)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let c = if on {
-            self.accent.gamma_multiply(0.19)
+            self.accent.gamma_multiply(0.10)
         } else if response.hovered() {
             Color32::from_gray(42)
         } else {
@@ -96,7 +96,7 @@ impl Layout {
         };
         ui.painter().rect(
             r,
-            8. * self.k,
+            3. * self.k,
             c,
             Stroke::new(
                 self.k,
@@ -108,6 +108,13 @@ impl Layout {
             ),
             StrokeKind::Inside,
         );
+        if on {
+            ui.painter().hline(
+                r.x_range(),
+                r.bottom(),
+                Stroke::new(2. * self.k, self.accent),
+            );
+        }
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -128,6 +135,13 @@ impl Layout {
     }
 }
 impl Keyboard {
+    pub fn suspend_preview(&mut self) {
+        if self.last.take().is_some() {
+            if let Some(player) = &self.player {
+                let _ = player.tx.send(Message::Preview(None));
+            }
+        }
+    }
     fn load(&mut self) {
         if self.loaded {
             return;
@@ -249,7 +263,7 @@ impl Keyboard {
         ui.set_opacity(page);
         let style = ui.style_mut();
         for id in style.text_styles.values_mut() {
-            id.size = 17. * k;
+            id.size = 18. * k;
         }
         style.spacing.item_spacing = vec2(9., 7.) * k;
         style.spacing.interact_size = vec2(42., 31.) * k;
@@ -676,4 +690,19 @@ impl Keyboard {
             }
         });
     }
+}
+pub fn white_preview(ui: &mut Ui, brightness: Option<i32>, maximum: i32) {
+    let width = ui.available_width();
+    let height = (width * 315. / 1014.).min(325.);
+    let (r, _) = ui.allocate_exact_size(vec2(width, height + 24.), Sense::hover());
+    let level = brightness
+        .map(|v| {
+            if v == 0 {
+                42
+            } else {
+                (125. + 130. * v as f32 / maximum.max(1) as f32).clamp(0., 255.) as u8
+            }
+        })
+        .unwrap_or(60);
+    board::paint(ui.painter(), r.shrink(12.), [[level; 3]; 4], 4);
 }

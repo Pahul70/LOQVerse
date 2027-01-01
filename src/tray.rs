@@ -9,13 +9,14 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
 };
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 pub static MINIMIZE: AtomicBool = AtomicBool::new(false);
 pub static HIDDEN: AtomicBool = AtomicBool::new(false);
+static MINIMIZED: AtomicBool = AtomicBool::new(false);
 static ROOT: AtomicIsize = AtomicIsize::new(0);
 static TO_TRAY: AtomicBool = AtomicBool::new(true);
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -26,6 +27,37 @@ static RESTART: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 const CALLBACK: u32 = WM_APP + 17;
 const OPEN: u32 = WM_APP + 18;
 const CLASS: *const u16 = w!("LOQVerseTrayHost");
+pub struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+fn acquire_named(name: *const u16) -> std::io::Result<Option<Instance>> {
+    unsafe {
+        let handle = CreateMutexW(null(), 0, name);
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return Ok(None);
+        }
+        Ok(Some(Instance(handle)))
+    }
+}
+pub fn acquire(demo: bool) -> std::io::Result<Option<Instance>> {
+    acquire_named(if demo {
+        w!("Local\\LOQVerse.Demo.Instance.v1")
+    } else {
+        w!("Local\\LOQVerse.Live.Instance.v1")
+    })
+}
+pub fn background() -> bool {
+    HIDDEN.load(Relaxed) || MINIMIZED.load(Relaxed)
+}
 pub fn existing() -> bool {
     unsafe {
         let h = FindWindowW(CLASS, null());
@@ -46,7 +78,7 @@ unsafe fn icon(h: HWND, op: u32) -> bool {
     for (slot, ch) in data
         .szTip
         .iter_mut()
-        .zip("Early Access LOQVerse 0.1".encode_utf16())
+        .zip("Early Access LOQVerse 0.2".encode_utf16())
     {
         *slot = ch;
     }
@@ -78,7 +110,23 @@ unsafe extern "system" fn dashboard(
     _: usize,
 ) -> isize {
     match m {
+        WM_SIZE => {
+            let minimized = wparam == SIZE_MINIMIZED as usize;
+            if MINIMIZED.swap(minimized, Relaxed) != minimized {
+                crate::sensors::win::wake();
+                if let Some(c) = CTX.get() {
+                    c.request_repaint();
+                }
+            }
+        }
+        WM_QUERYENDSESSION => return 1,
+        WM_ENDSESSION if wparam != 0 => {
+            QUIT.store(true, Relaxed);
+            PostMessageW(h, WM_CLOSE, 0, 0);
+            return 0;
+        }
         OPEN => {
+            MINIMIZED.store(false, Relaxed);
             HIDDEN.store(false, Relaxed);
             ShowWindow(
                 h,
@@ -132,6 +180,17 @@ unsafe extern "system" fn dashboard(
         _ => {}
     }
     DefSubclassProc(h, m, wparam, l)
+}
+
+#[test]
+fn instance_guard_is_exclusive_and_released() {
+    let name: Vec<u16> = format!("Local\\LOQVerse.Test.{}\0", std::process::id())
+        .encode_utf16()
+        .collect();
+    let first = acquire_named(name.as_ptr()).unwrap().unwrap();
+    assert!(acquire_named(name.as_ptr()).unwrap().is_none());
+    drop(first);
+    assert!(acquire_named(name.as_ptr()).unwrap().is_some());
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, wparam: usize, l: isize) -> isize {
     match m {

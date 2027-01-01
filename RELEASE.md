@@ -2,7 +2,7 @@
 
 ## 1. Prepare the release
 
-Early Access 0.1 uses MSI version 0.7.1 to upgrade 0.7.0. Keep the existing install folder and service name.
+Early Access 0.2 uses MSI version 0.7.7 to upgrade 0.7.6. Keep the existing install folder and service name. MSI closes old dashboard processes before replacing files to avoid leaving rollback copies running.
 
 1. Install stable Rust for x86_64-pc-windows-msvc, Visual Studio Build Tools with Desktop development with C++, the Windows SDK, Git and [GitHub CLI](https://cli.github.com/). Use an x64 Developer PowerShell from the project root. Verify `cargo --version`, `rustc -Vv`, `Get-Command cl,link,git,gh`.
 2. Review COPYING, THIRD_PARTY.md, the fonts, the toolkit notice and dependency licenses. Confirm redistribution rights for the product photos and branding before uploading source or binaries. Replace or remove artwork you cannot distribute. Review the privileged helper and installer with another developer before a public release.
@@ -51,8 +51,8 @@ Rebuild from the exact committed version before tagging. The public repository t
 
 ```powershell
 $v = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
-$dir = "dist\Early-Access-LOQVerse-0.1-x64"
-$file = "$dir\Early-Access-LOQVerse-0.1-x64.msi"
+$dir = "dist\Early-Access-LOQVerse-0.2-x64"
+$file = "$dir\Early-Access-LOQVerse-0.2-x64.msi"
 Get-AuthenticodeSignature $file | Format-List Status,SignerCertificate
 Get-FileHash $file -Algorithm SHA256
 Get-Content "$dir\SHA256SUMS.txt"
@@ -63,10 +63,12 @@ gh release create "v$v" $file "$dir\SHA256SUMS.txt" --verify-tag --draft --prere
 gh repo view --web
 ```
 
-Review the draft under Releases. Add tested configurations, known issues, the signature status, administrator requirement, rollback instructions and a link to the tagged source. Check the hash and attached files. When ready for public access, review GitHub repository visibility settings and change the repository to public. Publish the draft as a prerelease. Mark a later validated build stable by releasing it without the prerelease flag. Do not silently replace a published installer.
+Review the draft under Releases. Add tested configurations, known issues, the signature status, administrator requirement, rollback instructions and a link to the tagged source. Check the hash and attached files. Publish the draft as a prerelease. Mark a later validated build stable by releasing it without the prerelease flag. Do not silently replace a published installer.
 
 For later releases commit the version changes and push main before creating the next tag. Use [GitHub repository creation](https://cli.github.com/manual/gh_repo_create) and [release management](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository?tool=cli) for alternate workflows.
 
 ## 6. Configure update checks
 
-After a public repository exists, enter the actual owner/repository in Settings. Choose All releases to see a preview. Stable selects published non-prereleases. Beta includes tags containing beta. Check now retrieves public release metadata, and View releases opens GitHub in the default browser. Manual is the default. Daily and weekly check at startup when due. Downloads and installation require user action. No account or GitHub token is stored in the app.
+Use the Cargo version as the release tag, for example `v0.7.7`. The Early Access title is independent of the version. Increase the patch number for each installer, including prereleases. Publish only after attaching the MSI and checksum. A push, a tag alone or a draft won't trigger notifications.
+
+Settings → About defaults to daily checks of all public releases in Pahul70/LOQVerse. Stable excludes previews. Beta includes stable versions and beta tags such as `v0.8.0-beta.1`. All releases includes numeric tags marked as GitHub prereleases. The app compares semantic versions and ignores unversioned tags such as `EarlyAcess`. Test the public feed after publishing with `cargo test --locked public_release_feed -- --ignored --nocapture`.

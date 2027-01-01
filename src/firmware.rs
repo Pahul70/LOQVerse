@@ -52,6 +52,27 @@ struct Speed {
     #[serde(rename = "CurrentFanSpeed")]
     rpm: i32,
 }
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FullSpeed {
+    #[serde(rename = "Status")]
+    status: bool,
+}
+
+fn fan_reading(
+    primary: Option<i32>,
+    alternate: impl FnOnce() -> Option<i32>,
+) -> (Option<i32>, bool) {
+    let valid = |v: &i32| (0..=12000).contains(v);
+    let primary = primary.filter(valid);
+    if primary.is_some_and(|rpm| rpm > 0) {
+        return (primary, false);
+    }
+    if let Some(rpm) = alternate().filter(valid) {
+        return (Some(rpm), true);
+    }
+    (primary, false)
+}
+
 pub struct Controls {
     fan: Option<FanMethod>,
     ids: [i32; 2],
@@ -109,7 +130,16 @@ impl Controls {
         if let Ok(rows) = conn
             .raw_query::<FanTable>("SELECT Fan_Id,CurrentFanMaxSpeed FROM LENOVO_FAN_TABLE_DATA")
         {
-            if rows.iter().any(|r| r.Fan_Id == 0) && !rows.iter().any(|r| r.Fan_Id == 2) {
+            let mut distinct: Vec<_> = rows
+                .iter()
+                .map(|r| r.Fan_Id)
+                .filter(|&id| (0..=255).contains(&id))
+                .collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if let [first, second] = distinct.as_slice() {
+                ids = [*first, *second];
+            } else if distinct == [0] {
                 ids = [0, 1];
             }
             for row in rows {
@@ -135,26 +165,51 @@ impl Controls {
             max_rpm,
         })
     }
-    fn speed(&self, i: usize) -> Option<i32> {
-        if self.ids[0] == 1 {
-            if let Some(v) = self
-                .read([0x04030001, 0x04030002][i])
-                .filter(|v| (0..=12000).contains(v))
-            {
-                return Some(v);
+    pub fn fans(&self) -> Snapshot {
+        let mut state = Snapshot {
+            max_rpm: self.max_rpm,
+            ..Default::default()
+        };
+        for (i, id) in self.ids.iter().copied().enumerate() {
+            let feature = [0x04030001, 0x04030002][i];
+            let capability = || self.read(feature);
+            let method = || {
+                let fan = self.fan.as_ref()?;
+                self.conn
+                    .exec_instance_method::<FanMethod, _, Speed>(
+                        "Fan_GetCurrentFanSpeed",
+                        &fan.path,
+                        FanId { id },
+                    )
+                    .ok()
+                    .map(|v| v.rpm)
+            };
+            let legacy = self.ids != [1, 2];
+            let (rpm, fallback) = if legacy {
+                fan_reading(method(), capability)
+            } else {
+                fan_reading(capability(), method)
+            };
+            state.rpm[i] = rpm;
+            if rpm.is_some() {
+                state.fan_source[i] = if legacy ^ fallback {
+                    format!("Lenovo fan method · ID {id}")
+                } else {
+                    format!("Lenovo feature · {feature:#010x}")
+                };
             }
         }
-        let method = self.fan.as_ref()?;
-        let v = self
-            .conn
-            .exec_instance_method::<FanMethod, _, Speed>(
-                "Fan_GetCurrentFanSpeed",
-                &method.path,
-                FanId { id: self.ids[i] },
+        state
+    }
+    fn legacy_full_speed(&self) -> Option<i32> {
+        self.conn
+            .exec_instance_method::<FanMethod, _, FullSpeed>(
+                "Fan_Get_FullSpeed",
+                &self.fan.as_ref()?.path,
+                (),
             )
-            .ok()?
-            .rpm;
-        (0..=12000).contains(&v).then_some(v)
+            .ok()
+            .map(|v| i32::from(v.status))
     }
     fn read(&self, id: i32) -> Option<i32> {
         if self.path.is_empty() {
@@ -178,7 +233,11 @@ impl Controls {
                 });
             }
             limits[i] = limits[i].and_then(|mut l| {
-                l.current = self.read(*id)?;
+                l.current = if i == 9 && !self.flags.contains(id) {
+                    self.legacy_full_speed().or_else(|| self.read(*id))?
+                } else {
+                    self.read(*id)?
+                };
                 if i == 9 && !(0..=1).contains(&l.current) {
                     return None;
                 }
@@ -186,12 +245,9 @@ impl Controls {
             });
         }
         Snapshot {
-            platform: Default::default(),
             limits,
-            rpm: [self.speed(0), self.speed(1)],
-            max_rpm: self.max_rpm,
             writable: writable && self.custom && limits.iter().any(Option::is_some),
-            result: None,
+            ..self.fans()
         }
     }
     pub fn set(&self, index: usize, v: i32, baseline: i32, state: &Snapshot) -> bool {
@@ -200,6 +256,21 @@ impl Controls {
         };
         if !state.writable || !l.allows(v) || l.current != baseline {
             return false;
+        }
+        if index == 9 && !self.flags.contains(&IDS[9]) {
+            if let Some(old) = self.legacy_full_speed() {
+                return old == baseline
+                    && self.fan.as_ref().is_some_and(|fan| {
+                        self.conn
+                            .exec_instance_method::<FanMethod, _, ()>(
+                                "Fan_Set_FullSpeed",
+                                &fan.path,
+                                FullSpeed { status: v == 1 },
+                            )
+                            .is_ok()
+                            && self.legacy_full_speed() == Some(v)
+                    });
+            }
         }
         if self
             .conn
@@ -266,4 +337,12 @@ impl Controls {
                 )
                 .is_ok()
     }
+}
+
+#[test]
+fn zero_or_invalid_tachometer_tries_alternate_without_inventing_rpm() {
+    assert_eq!(fan_reading(Some(0), || Some(2700)), (Some(2700), true));
+    assert_eq!(fan_reading(Some(0), || Some(0)), (Some(0), true));
+    assert_eq!(fan_reading(Some(-1), || Some(65535)), (None, false));
+    assert_eq!(fan_reading(Some(2150), || panic!()), (Some(2150), false));
 }

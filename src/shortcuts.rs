@@ -77,7 +77,7 @@ pub fn handle(key: u8) {
             } else {
                 "ms-settings:display"
             };
-            let _ = std::process::Command::new("explorer.exe").arg(uri).spawn();
+            let _ = crate::windows_settings::open_settings(uri);
         }
         8 => {
             let Some(now) = display::current() else {

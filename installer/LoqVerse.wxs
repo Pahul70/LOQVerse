@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="Early Access LOQVerse 0.1" Language="1033" Version="$(var.Version)"
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Product Id="*" Name="Early Access LOQVerse 0.2" Language="1033" Version="$(var.Version)"
            Manufacturer="LOQ-Verse" UpgradeCode="2B84A5B8-B7E4-436A-98F4-C3C28F63A482">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of LOQ-Verse is installed."/>
+    <util:CloseApplication Id="CloseLOQVerse" Target="loq-verse.exe" CloseMessage="yes" EndSessionMessage="yes" ElevatedCloseMessage="yes" ElevatedEndSessionMessage="yes" RebootPrompt="no" Timeout="3" TerminateProcess="0">1</util:CloseApplication>
     <MediaTemplate EmbedCab="yes"/>
     <Icon Id="LoqVerse.exe" SourceFile="target\release\loq-verse.exe"/>
     <Property Id="ARPPRODUCTICON" Value="LoqVerse.exe"/>
@@ -15,7 +16,7 @@
           <Component Id="Dashboard" Guid="*" Win64="yes">
             <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="LOQ-Verse" Type="string" Value="&quot;[#DashboardExe]&quot; --tray" />
             <File Id="DashboardExe" Source="target\release\loq-verse.exe" KeyPath="yes">
-              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Early Access LOQVerse 0.1" WorkingDirectory="AppDir" Advertise="yes" Icon="LoqVerse.exe" IconIndex="0"/>
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Early Access LOQVerse 0.2" WorkingDirectory="AppDir" Advertise="yes" Icon="LoqVerse.exe" IconIndex="0"/>
             </File>
           </Component>
           <Component Id="Helper" Guid="*" Win64="yes">
@@ -31,6 +32,13 @@
           <Component Id="Grotesk" Guid="*" Win64="yes">
             <File Source="fonts\space-grotesk-OFL.txt" KeyPath="yes"/>
           </Component>
+          <Directory Id="PawnNotices" Name="pawnio">
+            <Component Id="PawnSources" Guid="3C7EED93-92CF-40F7-8953-1B7452446748" Win64="yes">
+              <File Id="PawnLicense" Source="third_party\pawnio\COPYING" KeyPath="yes"/>
+              <File Source="third_party\pawnio\source-0.2.12.zip"/>
+              <File Source="third_party\pawnio\NOTICE.md"/>
+            </Component>
+          </Directory>
           <Directory Id="IconDir" Name="icons">
             <Component Id="SystemIcons" Guid="AA92E6BE-E18D-4C39-990C-47BE9C0F1250" Win64="yes">
               <File Source="assets\icons\balanced-airplane.svg"/>
@@ -78,8 +86,8 @@
         </Directory>
       </Directory>
     </Directory>
-    <Feature Id="Main" Title="Early Access LOQVerse 0.1" Level="1">
-      <ComponentRef Id="License"/><ComponentRef Id="Dashboard"/><ComponentRef Id="Helper"/>
+    <Feature Id="Main" Title="Early Access LOQVerse 0.2" Level="1">
+      <ComponentRef Id="PawnSources"/><ComponentRef Id="License"/><ComponentRef Id="Dashboard"/><ComponentRef Id="Helper"/>
       <ComponentRef Id="Manrope"/><ComponentRef Id="Grotesk"/><ComponentRef Id="SystemIcons"/>
     </Feature>
     <CustomAction Id="RestoreHotkeys" FileKey="HelperExe" ExeCommand="--restore-lenovo-hotkeys" Execute="deferred" Impersonate="no" Return="check"/>

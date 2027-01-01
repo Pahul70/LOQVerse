@@ -9,3 +9,6 @@ LOQ-Verse is distributed under GPL-3.0. See COPYING and the corresponding source
 - Lenovo and LOQ are trademarks of their owners. Product imagery was supplied for this project. No affiliation or endorsement is implied. The software license does not grant rights to third-party branding or product art.
 - [NVIDIA NVML](https://github.com/NVIDIA/go-nvml/blob/main/pkg/nvml/nvml.h) documents the driver clock-offset API used by clocks.rs. It is loaded from Windows System32.
 - HWiNFO, Windows, NVIDIA, Lenovo software and LibreHardwareMonitor are external products. Their applications and drivers are not redistributed.
+
+- [PawnIO.Modules 0.2.12](https://github.com/namazso/PawnIO.Modules/tree/0.2.12), copyright namazso, LGPL-2.1-or-later. The unmodified signed IntelMSR module is embedded in the helper. Matching complete sources, license and notices are in third_party/pawnio and installed under pawnio. The PawnIO driver and PawnIOLib DLL are separate optional installations from https://pawnio.eu/.
+- Voltage register layout was checked against published [IntelVoltageControl documentation](https://github.com/jamestut/IntelVoltageControl) and [coreboot mailbox definitions](https://github.com/coreboot/coreboot/tree/main/src/drivers/intel/oc_mailbox). The bounded Rust backend is original code. No ThrottleStop code is redistributed.
