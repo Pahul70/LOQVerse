@@ -30,13 +30,15 @@ try {
         throw 'WiX download did not match the pinned release'
     }
     Expand-Archive $zip target\wix -Force
-    & target\wix\candle.exe -nologo -arch x64 -ext target\wix\WixUtilExtension.dll "-dVersion=$version" -out target\LoqVerse.wixobj installer\LoqVerse.wxs
+    $license = (Get-Content -Raw COPYING).Replace('\','\\').Replace('{','\{').Replace('}','\}').Replace([string][char]13,'').Replace([string][char]10,'\par ')
+    Set-Content -Encoding ascii -LiteralPath target\license.rtf -Value ('{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs18 '+$license+'}')
+    & target\wix\candle.exe -nologo -arch x64 -ext target\wix\WixUtilExtension.dll -ext target\wix\WixUIExtension.dll "-dVersion=$version" -out target\LoqVerse.wixobj installer\LoqVerse.wxs
     if ($LASTEXITCODE) { throw 'WiX compilation failed' }
-    & target\wix\light.exe -nologo -spdb -ext target\wix\WixUtilExtension.dll -out "target\release\$releaseName.msi" target\LoqVerse.wixobj
+    & target\wix\light.exe -nologo -spdb -ext target\wix\WixUtilExtension.dll -ext target\wix\WixUIExtension.dll -out "target\release\$releaseName.msi" target\LoqVerse.wixobj
     if ($LASTEXITCODE) { throw 'WiX linking failed' }
     $name = "$releaseName.msi"
     Set-ReleaseSignature "target\release\$name"
-    $out = "dist\$releaseName"
+    $out = "dist\$version\$releaseName"
     New-Item -ItemType Directory -Path $out -Force | Out-Null
     Copy-Item -LiteralPath "target\release\$name" -Destination $out
     $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash

@@ -1,9 +1,30 @@
 use crate::tune_wire::{Limit, Snapshot};
 use eframe::egui::*;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Batch {
+    expected: [Option<i32>; 10],
+    last: Option<Instant>,
+}
+impl Batch {
+    fn matches(&self, state: &Snapshot) -> bool {
+        state.writable
+            && self
+                .expected
+                .iter()
+                .zip(state.limits)
+                .all(|(expected, limit)| {
+                    expected.is_none_or(|value| limit.is_some_and(|l| l.current == value))
+                })
+    }
+}
 
 #[derive(Default)]
 struct Session {
+    power: bool,
+    batch: Batch,
     open: bool,
     fans_only: bool,
     snapshot: Option<Snapshot>,
@@ -12,6 +33,11 @@ struct Session {
     message: &'static str,
 }
 static SESSION: Mutex<Session> = Mutex::new(Session {
+    power: false,
+    batch: Batch {
+        expected: [None; 10],
+        last: None,
+    },
     open: false,
     fans_only: false,
     snapshot: None,
@@ -38,8 +64,20 @@ static OVERLAYS: [Mutex<OverlaySession>; 3] = [const {
         message: "",
     })
 }; 3];
+pub fn power_page(active: bool) {
+    SESSION.lock().unwrap().power = active;
+}
 pub fn visible(open: bool, fans_only: bool) {
     let mut s = SESSION.lock().unwrap();
+    if !open && s.busy && s.batch.last.is_some() {
+        s.pending.clear();
+        s.busy = false;
+        s.message = "Custom changes interrupted. Check the applied values.";
+        s.batch = Batch::default();
+        s.snapshot = None;
+        s.open = false;
+        return;
+    }
     if s.open && !open && !s.busy {
         *s = Session::default();
     }
@@ -54,16 +92,34 @@ pub fn overlay_visible(open: bool) {
         session.lock().unwrap().open = open;
     }
 }
+pub fn service_states() -> [u8; 3] {
+    std::array::from_fn(|i| OVERLAYS[i].lock().unwrap().state)
+}
 pub fn poll(read: impl FnOnce((u8, i32, i32)) -> Option<Snapshot>) {
-    let (request, fans_only) = {
+    let (request, fans_only, power) = {
         let mut s = SESSION.lock().unwrap();
         if !s.open && !s.busy {
             return;
         }
-        (s.pending.pop_front(), s.fans_only)
+        if s.batch
+            .last
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
+        if s.fans_only && !s.busy && s.batch.last.is_some() {
+            s.batch = Batch::default();
+        }
+        (
+            s.pending.pop_front(),
+            s.fans_only && s.batch.last.is_none(),
+            s.power,
+        )
     };
     let poll = if fans_only {
         crate::tune_wire::FANS_ONLY
+    } else if power {
+        crate::tune_wire::CURVE_READ
     } else {
         255
     };
@@ -72,20 +128,68 @@ pub fn poll(read: impl FnOnce((u8, i32, i32)) -> Option<Snapshot>) {
     if !s.open && !s.busy {
         return;
     }
-    if request.is_none() && s.fans_only != fans_only {
+    if request.is_none() && !s.pending.is_empty() {
+        // Apply was clicked while this older snapshot was in flight.
         return;
     }
-    if request.is_some() {
+    if request.is_none() && s.fans_only != fans_only && s.batch.last.is_none() {
+        return;
+    }
+    if let Some((cmd, target, _)) = request.filter(|(cmd, _, _)| (*cmd as usize) < 10) {
+        s.batch.expected[cmd as usize] = Some(target);
+        if state
+            .as_ref()
+            .is_some_and(|v| v.result == Some(true) && s.batch.matches(v))
+        {
+            s.batch.last = Some(Instant::now());
+            s.message = if s.pending.is_empty() {
+                "Rechecking Custom settings…"
+            } else {
+                "Applying Custom settings…"
+            };
+        } else {
+            s.pending.clear();
+            s.batch = Batch::default();
+            s.busy = false;
+            s.message =
+                "Custom apply stopped. Some changes may remain. Check AC, mode and Services.";
+        }
+    } else if request.is_none() && s.batch.last.is_some() {
+        if !state.as_ref().is_some_and(|v| s.batch.matches(v)) {
+            s.message =
+                "Custom settings changed or became unavailable. Check AC, mode and Services.";
+            s.busy = false;
+            s.batch = Batch::default();
+        } else if s.busy
+            && s.batch
+                .last
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            s.busy = false;
+            s.message = "Custom settings verified after applying.";
+        }
+    } else if request.is_some_and(|r| r.0 == crate::tune_wire::CURVE_WRITE) {
+        s.busy = false;
+        s.message = match state.as_ref().map(|v| (v.curve_status, v.result)) {
+            Some((1, Some(true))) => "Fan curve verified by firmware.",
+            Some((2, _)) => "Verification failed. Previous fan curve restored.",
+            Some((0, _)) => "Curve rejected. Check Custom mode, AC and full speed, then refresh.",
+            _ => "Fan curve unconfirmed. Check RPM and cooling before continuing.",
+        };
+    } else if let Some((_, target, _)) = request.filter(|v| v.0 == crate::tune_wire::GPU_MODE) {
+        let result = state
+            .as_ref()
+            .and_then(|v| v.platform.gpu_result)
+            .unwrap_or(crate::tune_wire::GpuResult::NotConfirmed);
+        crate::graphics::feedback(target, Some(result));
+        s.busy = !s.pending.is_empty();
+        s.message = "";
+    } else if request.is_some() {
         if state.as_ref().and_then(|v| v.result) != Some(true) {
             s.pending.clear();
         }
         s.busy = !s.pending.is_empty();
         s.message = if state.as_ref().and_then(|v| v.result) == Some(true) {
-            if let Some((cmd, target, old)) = request {
-                if cmd == crate::tune_wire::OFFSET + 14 && (old == 3 || target == 3) {
-                    crate::graphics::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
             "Change confirmed by readback."
         } else {
             "Change unconfirmed. Check the current value."
@@ -167,6 +271,8 @@ fn demo() -> Snapshot {
         platform: Default::default(),
         writable: true,
         result: None,
+        curve: None,
+        curve_status: 0,
     }
 }
 pub fn section(ui: &mut Ui, title: &str, accent: Color32) {
@@ -195,9 +301,10 @@ pub fn section(ui: &mut Ui, title: &str, accent: Color32) {
 }
 pub fn style(ui: &mut Ui, accent: Color32, reduced: bool) {
     let style = ui.style_mut();
+    style.spacing.item_spacing.y = 6.;
     for (key, size) in [
-        (TextStyle::Body, 15.5),
-        (TextStyle::Button, 15.5),
+        (TextStyle::Body, 16.5),
+        (TextStyle::Button, 16.),
         (TextStyle::Small, 13.),
         (TextStyle::Monospace, 15.),
     ] {
@@ -250,15 +357,13 @@ fn gauge(ui: &mut Ui, index: usize, rpm: Option<i32>, max: Option<i32>, accent: 
         Stroke::new(6_f32, Color32::from_gray(43)),
     ));
     if let (Some(speed), Some(ceiling)) = (rpm, max.filter(|v| *v > 0)) {
-        let fraction = ui.ctx().animate_value_with_time(
+        let fraction = crate::home::follow(
+            ui.ctx(),
             Id::new(("fan-gauge", index)),
             (speed as f32 / ceiling as f32).clamp(0., 1.),
-            if ui.style().animation_time == 0. {
-                0.
-            } else {
-                0.45
-            },
-        );
+            ui.style().animation_time == 0.,
+        )
+        .clamp(0., 1.);
         let stop = start + sweep * fraction;
         p.add(Shape::line(
             arc(center, 34., start, stop),
@@ -330,7 +435,28 @@ fn firmware_values_outside_custom_range_stay_on_track() {
     l.max = l.min;
     assert_eq!(position(l, 40), 0.);
 }
+fn track_fill(p: &Painter, start: Pos2, end: Pos2, from: Color32, to: Color32) {
+    let mut mesh = Mesh::default();
+    let aa = 1. / p.ctx().pixels_per_point();
+    for (point, ink) in [(start, from), (end, to)] {
+        for (dy, col) in [
+            (-2. - aa, Color32::TRANSPARENT),
+            (-2., ink),
+            (2., ink),
+            (2. + aa, Color32::TRANSPARENT),
+        ] {
+            mesh.colored_vertex(point + vec2(0., dy), col);
+        }
+    }
+    for i in 0..3 {
+        mesh.add_triangle(i, i + 1, i + 4);
+        mesh.add_triangle(i + 4, i + 1, i + 5);
+    }
+    p.add(mesh);
+    p.circle_filled(start, 2., from);
+}
 fn slider(
+    hot: bool,
     ui: &mut Ui,
     value: &mut i32,
     limit: Limit,
@@ -344,20 +470,29 @@ fn slider(
     } else {
         Sense::hover()
     };
-    let (bounds, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), sense);
-    let rect = bounds.shrink2(vec2(8., 0.));
-    if editable && (response.dragged() || response.clicked() || response.drag_stopped()) {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            *value = snap(limit, (pointer.x - rect.left()) / rect.width().max(1.));
-        }
+    let (bounds, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), sense);
+    let rect = bounds.shrink2(vec2(11., 0.));
+    let held = editable && response.is_pointer_button_down_on();
+    let pointer = if held {
+        ui.input(|i| i.pointer.interact_pos())
+    } else if editable && (response.clicked() || response.drag_stopped()) {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+    let raw = pointer.map(|p| ((p.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.));
+    if let Some(x) = raw {
+        *value = snap(limit, x);
     }
-    let target = position(limit, *value);
-    let immediate =
-        ui.style().animation_time == 0. || response.dragged() || response.drag_stopped();
+    // Track the cursor continuously. Only the staged firmware value is quantized.
+    let target = raw
+        .filter(|_| held)
+        .unwrap_or_else(|| position(limit, *value));
+    let immediate = held || ui.style().animation_time == 0.;
     let animated = ui.ctx().animate_value_with_time(
         Id::new(("rail fill", index)),
         target,
-        if immediate { 0. } else { 0.32 },
+        if immediate { 0. } else { 0.10 },
     );
     let fraction = if immediate {
         target
@@ -369,26 +504,48 @@ fn slider(
         .with_clip_rect(ui.clip_rect().intersect(bounds));
     let y = rect.center().y;
     let end = pos2(rect.left() + rect.width() * fraction, y);
-    let ink = if editable {
-        accent
+    let strength = if editable { 1. } else { 0.68 };
+    let (from, to) = if hot {
+        (
+            Color32::from_rgb(171, 15, 40),
+            Color32::from_rgb(255, 63, 70),
+        )
     } else {
-        accent.gamma_multiply(0.66)
+        (accent.gamma_multiply(0.68), accent)
     };
-    p.hline(
-        rect.x_range(),
-        y,
+    let ink = to.gamma_multiply(strength);
+    p.line_segment(
+        [rect.left_center(), rect.right_center()],
         Stroke::new(4_f32, Color32::from_gray(47)),
     );
     if fraction > 0. {
-        p.line_segment([rect.left_center(), end], Stroke::new(4_f32, ink));
+        track_fill(
+            &p,
+            rect.left_center(),
+            end,
+            from.gamma_multiply(strength),
+            ink,
+        );
     }
-    p.circle_filled(end, 6.5, ink);
-    p.circle_filled(end, 3., super::FG);
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        editable && (response.hovered() || held),
+        ui.style().animation_time,
+    );
+    let press = ui.ctx().animate_bool_with_time(
+        response.id.with("press"),
+        held,
+        ui.style().animation_time * 0.5,
+    );
+    p.circle_filled(end, 10., ink.gamma_multiply(0.14 * hover));
+    p.circle_filled(end, 6.5 + 1.2 * hover + 1.2 * press, ink);
+    p.circle_filled(end, 3. + press, super::FG);
     if editable {
         response.on_hover_cursor(CursorIcon::PointingHand);
     }
 }
 fn setting(
+    hot: bool,
     ui: &mut Ui,
     state: &mut Snapshot,
     index: usize,
@@ -411,7 +568,20 @@ fn setting(
         .data_mut(|d| d.get_temp::<i32>(id))
         .unwrap_or(limit.current);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(16.).color(super::DIM));
+        ui.label(RichText::new(label).size(16.).color(super::DIM))
+            .on_hover_text(
+                [
+                    "CPU power during longer workloads.",
+                    "Short bursts of extra CPU power.",
+                    "How long the CPU can use boost power.",
+                    "CPU power while the dedicated GPU is working.",
+                    "The CPU slows down near this temperature.",
+                    "Power available to the GPU before boost.",
+                    "Extra GPU power when the system has room.",
+                    "Power the GPU can share with the CPU.",
+                    "The GPU slows down near this temperature.",
+                ][index],
+            );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{value} {unit}"))
@@ -420,7 +590,7 @@ fn setting(
             );
         });
     });
-    slider(ui, &mut value, limit, accent, enabled && !busy, index);
+    slider(hot, ui, &mut value, limit, accent, enabled && !busy, index);
     ui.data_mut(|d| d.insert_temp(id, value));
     ui.add_space((ui.ctx().screen_rect().height() * 0.086 - 58.).clamp(4., 38.));
 }
@@ -442,7 +612,9 @@ pub fn overlay_control(ui: &mut Ui, preview: bool) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).strong());
-                if status == 1 && ui.add_enabled(!busy, Button::new("Turn off…")).clicked() {
+                if matches!(status, 1 | 4)
+                    && ui.add_enabled(!busy, Button::new("Turn off…")).clicked()
+                {
                     session.lock().unwrap().confirm = true;
                 }
                 if status == 2 && ui.add_enabled(!busy, Button::new("Restore")).clicked() {
@@ -451,12 +623,16 @@ pub fn overlay_control(ui: &mut Ui, preview: bool) {
                     state.busy = true;
                     state.message = "Restoring…";
                 }
-                ui.weak(match status {
-                    1 => "On",
-                    2 => "Off",
-                    3 => "Disabled elsewhere",
-                    _ => "Unavailable",
-                });
+                ui.colored_label(
+                    crate::DIM,
+                    match status {
+                        1 => "Running",
+                        4 => "Enabled · Stopped",
+                        2 => "Off",
+                        3 => "Disabled elsewhere",
+                        _ => "Unavailable",
+                    },
+                );
             });
             if !message.is_empty() {
                 ui.label(message);
@@ -493,7 +669,14 @@ pub fn overlay_control(ui: &mut Ui, preview: bool) {
         });
     }
 }
-pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
+pub fn show(
+    ui: &mut Ui,
+    preview: bool,
+    custom: bool,
+    accent: Color32,
+    failed: bool,
+    hot: bool,
+) -> bool {
     let page_width = ui.max_rect().width();
     let bounds = ui.max_rect();
 
@@ -513,7 +696,7 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
     let state = state.get_or_insert_with(Default::default);
     let writable = custom && (preview || state.writable);
     let mut switch = false;
-    ScrollArea::vertical().id_salt("power").show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false,true]).id_salt("power").show(ui, |ui| {
         Frame::NONE.inner_margin(28).show(ui, |ui| {
             ui.set_width((page_width - 66.).max(300.));
             let width = ui.available_width();
@@ -532,8 +715,10 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
             p.text(
                 hero.min + vec2(0., 59.),
                 Align2::LEFT_CENTER,
-                if writable {
-                    "Custom mode  ·  Firmware controls ready"
+                if failed && !preview {
+                    "Mode declined or changed. Check AC and Services."
+                } else if writable {
+                    "Drag to adjust. Select Apply to save changes."
                 } else if available && state.limits.iter().all(Option::is_none) {
                     "Custom controls unavailable on this firmware"
                 } else if !available {
@@ -545,6 +730,13 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
                 super::DIM,
             );
 
+            if !preview {
+                let tools=crate::voltage_ui::tools(ui.ctx());
+                let running=OVERLAYS[1..].iter().any(|v|v.lock().unwrap().state==1);
+                if running || tools.is_some_and(|t|t.toolkit){
+                    ui.colored_label(Color32::from_rgb(255,190,106),"Another Lenovo service or tuning app is running. If Custom settings revert, check Services.");
+                }
+            }
             ui.spacing_mut().item_spacing.x = 32.;
             ui.columns(2, |columns| {
                 for (col, range) in [0..5, 5..9].into_iter().enumerate() {
@@ -553,13 +745,13 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
                     section(ui, if col == 0 { "CPU" } else { "GPU" }, accent);
                     ui.add_space(10.);
                     for index in range {
-                        setting(ui, state, index, preview, writable, busy, accent);
+                        setting(hot,ui, state, index, preview, writable, busy, accent);
                     }
                 }
             });
             ui.add_space(12.);
             if state.rpm == [Some(0), Some(0)] && !preview {
-                ui.weak("Both sensors report 0 RPM. Check Diagnostics for fan sources.");
+                ui.colored_label(crate::DIM, "Both sensors report 0 RPM. Check Diagnostics for fan sources.");
             }
             let compact = width < 820.;
             let mut changes = Vec::new();
@@ -607,7 +799,7 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
                 if !writable {
                     switch = ui
                         .add_enabled(
-                            available && state.limits.iter().any(Option::is_some),
+                            !busy && !custom && available && state.platform.modes.is_none_or(|m|m&8!=0) && state.limits.iter().any(Option::is_some),
                             button("Switch to Custom"),
                         )
                         .clicked();
@@ -638,9 +830,11 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
                         }
                     } else {
                         let mut session = SESSION.lock().unwrap();
+                        session.batch = Batch {last:Some(Instant::now()),..Default::default()};
                         session.busy = true;
                         session.message = "Applying…";
                         session.pending = changes.clone().into();
+                        crate::sensors::win::wake();
                     }
                     for (i, _, old) in changes {
                         ui.data_mut(|d| {
@@ -652,6 +846,7 @@ pub fn show(ui: &mut Ui, preview: bool, custom: bool, accent: Color32) -> bool {
             if !message.is_empty() {
                 ui.colored_label(accent, message);
             }
+            if !preview {curve_editor(ui,state,writable,busy,accent);}
         });
     });
     if preview {
@@ -704,6 +899,15 @@ pub fn fan_rpm() -> [Option<i32>; 2] {
         .as_ref()
         .map_or([None; 2], |s| s.rpm)
 }
+pub fn supported_modes() -> u8 {
+    SESSION
+        .lock()
+        .unwrap()
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.platform.modes)
+        .unwrap_or(15)
+}
 pub fn current() -> (Snapshot, bool, &'static str) {
     let s = SESSION.lock().unwrap();
     (s.snapshot.clone().unwrap_or_default(), s.busy, s.message)
@@ -711,13 +915,174 @@ pub fn current() -> (Snapshot, bool, &'static str) {
 pub fn change(index: usize, value: i32, baseline: i32) {
     let mut s = SESSION.lock().unwrap();
     if !s.busy {
+        s.batch = Batch::default();
         s.pending
             .push_back((crate::tune_wire::OFFSET + index as u8, value, baseline));
         s.busy = true;
-        s.message = "Applying…";
+        if index == 14 {
+            crate::graphics::feedback(value, None);
+            s.message = "";
+        } else {
+            s.message = "Applying…";
+        }
         crate::sensors::win::wake();
     }
 }
 pub fn has_pending() -> bool {
-    !SESSION.lock().unwrap().pending.is_empty()
+    let s = SESSION.lock().unwrap();
+    !s.pending.is_empty()
+        && s.batch
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+}
+
+#[test]
+fn custom_verification_checks_the_entire_batch() {
+    let mut snapshot = demo();
+    let mut batch = Batch::default();
+    batch.expected[0] = Some(60);
+    batch.expected[9] = Some(0);
+    assert!(batch.matches(&snapshot));
+    snapshot.writable = false;
+    assert!(!batch.matches(&snapshot));
+    snapshot.writable = true;
+    snapshot.limits[0].as_mut().unwrap().current = 59;
+    assert!(!batch.matches(&snapshot));
+    snapshot.limits[0] = None;
+    assert!(!batch.matches(&snapshot));
+}
+
+fn move_point(levels: &mut [u8; 10], i: usize, value: u8) {
+    let value = value.clamp(crate::tune_wire::FLOOR[i], 10);
+    levels[i] = value;
+    for l in &mut levels[..i] {
+        *l = (*l).min(value);
+    }
+    for l in &mut levels[i + 1..] {
+        *l = (*l).max(value);
+    }
+}
+#[test]
+fn dragging_moves_neighbors_within_bounds() {
+    use crate::tune_wire::*;
+    let mut a = FLOOR;
+    move_point(&mut a, 0, 10);
+    assert_eq!(a, [10; 10]);
+    for i in (0..10).rev() {
+        move_point(&mut a, i, 0);
+        assert_eq!(unpack(pack(a).unwrap()), Some(a));
+    }
+    assert_eq!(a, FLOOR);
+}
+fn curve_editor(ui: &mut Ui, state: &Snapshot, writable: bool, busy: bool, accent: Color32) {
+    use crate::tune_wire::{pack, CURVE_WRITE};
+    let Some(curve) = state.curve else { return };
+    let base = curve.levels;
+    let id = Id::new("shared cooling");
+    let (mut levels, mut review) = ui
+        .data_mut(|d| d.get_temp::<([u8; 10], [u8; 10], bool)>(id))
+        .filter(|v| v.0 == base)
+        .map(|v| (v.1, v.2))
+        .unwrap_or((base, false));
+    let original = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with("first"), || base));
+    ui.add_space(20.);
+    ui.separator();
+    ui.heading("Fan curve");
+    ui.label("Drag a point to set the shared fan level. Adjacent levels follow to keep cooling steady as temperatures rise.");
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 252.), Sense::hover());
+    let plot = rect;
+    let left = plot.left() + 76.;
+    let step = (plot.width() - 100.) / 9.;
+    let x = |i: usize| left + step * i as f32;
+    let y = |l: u8| plot.top() + 20. + (10 - l) as f32 * 19.;
+    let p = ui.painter();
+    let text = |pos: Pos2, s: String| {
+        p.text(
+            pos,
+            Align2::CENTER_CENTER,
+            s,
+            FontId::monospace(14.),
+            super::DIM,
+        );
+    };
+    for n in [1, 4, 7, 10] {
+        p.hline(
+            left..=x(9),
+            y(n),
+            Stroke::new(1_f32, Color32::from_gray(47)),
+        );
+        text(pos2(left - 45., y(n)), n.to_string());
+    }
+    for (name, h) in [("CPU °C", 214.), ("GPU °C", 237.)] {
+        text(pos2(left - 45., plot.top() + h), name.into());
+    }
+    for i in 0..10 {
+        let c = pos2(x(i), y(levels[i]));
+        let hit = ui
+            .interact(
+                Rect::from_center_size(c, vec2(28., 32.)),
+                id.with(i),
+                Sense::drag(),
+            )
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        if !busy && hit.dragged() {
+            if let Some(at) = hit.interact_pointer_pos() {
+                move_point(&mut levels, i, ((y(0) - at.y) / 19.).round() as u8);
+                review = false;
+            }
+        }
+        text(pos2(x(i), plot.top() + 214.), curve.cpu[i].to_string());
+        text(pos2(x(i), plot.top() + 237.), curve.gpu[i].to_string());
+    }
+    let points: Vec<_> = levels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| pos2(x(i), y(*l)))
+        .collect();
+    p.add(Shape::line(points.clone(), Stroke::new(2.5_f32, accent)));
+    for (c, l) in points.into_iter().zip(levels) {
+        p.circle_filled(c, 7., accent);
+        p.circle_filled(c, 3., super::FG);
+        text(c - vec2(0., 15.), l.to_string());
+    }
+    let ready = writable && !busy && state.limits[9].is_some_and(|l| l.current == 0);
+    if !ready {
+        ui.label("Apply requires AC, Custom mode and full speed turned off. Apply any mode changes first.");
+        review = false;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Discard edits").clicked() {
+            levels = base;
+            review = false;
+        }
+        if original != base && ui.button("Load initial curve").clicked() {
+            levels = original;
+            review = false;
+        }
+        if review {
+            ui.label("Replace the firmware curve for both fans?");
+            if ui.button("Confirm curve").clicked() {
+                let mut s = SESSION.lock().unwrap();
+                if !s.busy && s.pending.is_empty() {
+                    s.batch = Batch::default();
+                    s.pending
+                        .push_back((CURVE_WRITE, pack(levels).unwrap(), pack(base).unwrap()));
+                    s.busy = true;
+                    s.message = "Verifying fan levels…";
+                    drop(s);
+                    crate::sensors::win::wake();
+                }
+                review = false;
+            }
+            if ui.button("Cancel").clicked() {
+                review = false;
+            }
+        } else if ui
+            .add_enabled(ready && levels != base, Button::new("Review curve"))
+            .clicked()
+        {
+            review = true;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, (base, levels, review)));
 }

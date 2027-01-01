@@ -1,12 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod chassis;
 mod clocks;
+mod conflicts;
 mod cpu;
 mod display;
+#[cfg(windows)]
+mod domains;
 mod github;
 mod graphics;
 mod home;
 mod hwinfo;
+#[cfg(windows)]
+mod input;
 mod keyboard;
 #[cfg(windows)]
 mod lenovo;
@@ -14,11 +19,13 @@ mod lenovo;
 mod lighting;
 mod monitor;
 mod navigation;
+mod notices;
 #[cfg(windows)]
 mod osd;
 mod panels;
 #[cfg(windows)]
 mod popup;
+mod power;
 mod sensors;
 mod settings;
 mod shortcuts;
@@ -46,7 +53,7 @@ const COLORS: [[u8; 3]; 4] = [
 ];
 const XS: [f32; 4] = [260., 540., 820., 1100.];
 const FG: Color32 = Color32::from_rgb(248, 248, 251);
-const DIM: Color32 = Color32::from_rgb(165, 165, 176);
+const DIM: Color32 = Color32::from_rgb(190, 193, 204);
 fn smooth(x: f32) -> f32 {
     let x = x.clamp(0., 1.);
     x * x * (3. - 2. * x)
@@ -82,7 +89,7 @@ impl Motion {
         let c = std::array::from_fn(|i| {
             lerp(
                 self.from[i] as f32..=COLORS[self.mode][i] as f32,
-                smooth(p / 0.89),
+                smooth(dt / 0.28),
             )
             .round() as u8
         });
@@ -94,7 +101,10 @@ impl Motion {
         };
         (
             c,
-            lerp(self.x..=XS[self.mode], smooth(dt / 0.42)),
+            lerp(
+                self.x..=XS[self.mode],
+                1. - (1. - (dt / 0.24).clamp(0., 1.)).powi(3),
+            ),
             a,
             shake,
             p,
@@ -106,9 +116,9 @@ impl Motion {
         }
         let (from, x, angle, ..) = self.frame(t);
         let (dur, kick, steps) = match m {
-            2 => (3.3, 0.45, 8.),
-            3 => (4., 0.62, 11.),
-            _ => (1.5, 0.24, 3.),
+            2 => (0.59, 0.18, 2.),
+            3 => (0.65, 0.20, 2.),
+            _ => (0.48, 0.12, 1.),
         };
         let arc = TAU / 3.;
         *self = Self {
@@ -124,6 +134,8 @@ impl Motion {
     }
 }
 struct Desk {
+    power: power::View,
+    notices: bool,
     keyboard: keyboard::Keyboard,
     nav: navigation::Navigation,
     settings: settings::Settings,
@@ -136,6 +148,7 @@ struct Desk {
     request: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pending: Option<(usize, f64)>,
     failed_until: f64,
+    custom_watch: Option<f64>,
     motion: Motion,
     data: VecDeque<Sample>,
     rx: Option<std::sync::mpsc::Receiver<Update>>,
@@ -193,6 +206,8 @@ impl Desk {
             },
             settings,
             updates: Default::default(),
+            notices: false,
+            power: power::View::default(),
             applied_layout: (false, false),
             restored: false,
             graph: Default::default(),
@@ -202,6 +217,7 @@ impl Desk {
             request,
             pending: None,
             failed_until: -1.,
+            custom_watch: None,
             motion: Motion::default(),
             rx,
             tick: Instant::now(),
@@ -226,6 +242,7 @@ impl Desk {
                 self.request
                     .store(lenovo::MODES[i], std::sync::atomic::Ordering::Relaxed);
                 self.pending = Some((i, t));
+                self.custom_watch = None;
                 self.motion.change(i, t);
                 sensors::win::wake();
 
@@ -288,9 +305,10 @@ impl Desk {
                 let _ = panels::export(
                     "status.txt",
                     &format!(
-                        "CPU {:?}   GPU {:?}   AC input {:?} W   mode {:?}   {:?}",
+                        "CPU {:?}   GPU {:?}   System {:?} W   AC input {:?} W   mode {:?}   {:?}",
                         v.metrics[0],
                         v.metrics[1],
+                        v.system,
                         v.input,
                         v.mode,
                         std::time::SystemTime::now()
@@ -320,12 +338,23 @@ impl Desk {
                     && self.request.load(std::sync::atomic::Ordering::Relaxed) == 0
                 {
                     self.pending = None;
+                    if wanted == 3 {
+                        self.custom_watch = Some(t + 4.);
+                    }
                 } else if t - started > 2. {
                     self.pending = None;
                     self.failed_until = t + 3.;
                 }
             }
             if self.pending.is_none() {
+                if let Some(deadline) = self.custom_watch {
+                    if t > deadline {
+                        self.custom_watch = None;
+                    } else if s.mode.is_some_and(|v| v != 3) {
+                        self.custom_watch = None;
+                        self.failed_until = t + 4.;
+                    }
+                }
                 if let Some(mode) = s.mode {
                     self.motion.change(mode, t);
                 }
@@ -450,7 +479,9 @@ impl Desk {
                 navigation::Page::Cpu
                     | navigation::Page::Tuning
                     | navigation::Page::Settings
+                    | navigation::Page::Services
                     | navigation::Page::Battery
+                    | navigation::Page::Power
                     | navigation::Page::Display
                     | navigation::Page::Diagnostics
                     | navigation::Page::Dashboard
@@ -487,13 +518,13 @@ impl Desk {
             ) {
             1.
         } else {
-            smooth(((t - started) / 0.19) as f32)
+            1. - (1. - ((t - started) as f32 / 0.22).clamp(0., 1.)).powi(3)
         };
         let mut body = ui.new_child(
             UiBuilder::new().max_rect(content.translate(vec2(0., (1. - entrance) * 9.))),
         );
         if entrance < 1. {
-            body.set_opacity(0.52 + 0.48 * entrance);
+            body.set_opacity(0.76 + 0.24 * entrance);
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         let ui = &mut body;
@@ -514,11 +545,19 @@ impl Desk {
             [s.metrics[0][1], s.metrics[1][1]],
             accent,
         );
+        monitor::POWER_PAGE.store(
+            !preview && self.nav.current == Page::Power,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         monitor::ADVANCED.store(
             self.settings.advanced
                 && matches!(
                     self.nav.current,
-                    Page::Dashboard | Page::Battery | Page::Diagnostics | Page::Display
+                    Page::Dashboard
+                        | Page::Battery
+                        | Page::Diagnostics
+                        | Page::Display
+                        | Page::Power
                 ),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -526,22 +565,46 @@ impl Desk {
             !preview && (self.settings.share || self.nav.current != Page::Keyboard || !rgb),
             self.nav.current == Page::Home && !self.settings.share,
         );
+        tuning::power_page(!preview && self.nav.current == Page::Tuning);
         tuning::overlay_visible(
-            !preview && self.nav.current == Page::Settings && self.settings.system_tab(ctx),
+            !preview
+                && (self.nav.current == Page::Tuning
+                    || self.nav.current == Page::Services
+                    || self.notices),
         );
         if rgb && self.nav.current == Page::Keyboard || page > 0. {
             return;
         }
         if self.nav.current == Page::Tuning {
-            if tuning::show(ui, preview, self.motion.mode == 3, accent) {
+            let custom = if preview {
+                self.motion.mode == 3
+            } else {
+                s.mode == Some(3) && self.pending.is_none() && s.online == Some(true)
+            };
+            if tuning::show(
+                ui,
+                preview,
+                custom,
+                accent,
+                t < self.failed_until,
+                self.motion.mode >= 2,
+            ) {
                 self.select_mode(3, t, preview, s);
             }
+            return;
+        }
+        if self.nav.current == Page::Power {
+            self.power.show(ui, &self.data, accent, preview);
             return;
         }
         if self.nav.current == Page::Cpu {
             if cpu::show(ui, preview, accent) {
                 self.nav.current = Page::Tuning;
             }
+            return;
+        }
+        if self.nav.current == Page::Services {
+            settings::services(ui, preview, accent);
             return;
         }
         if self.nav.current == Page::Settings {
@@ -592,6 +655,18 @@ impl eframe::App for Desk {
         eg::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| self.draw(ctx, ui));
+        if self.rx.is_none() || !tray::background() {
+            let [r, g, b] = COLORS[self.motion.mode];
+            if notices::show(
+                ctx,
+                &mut self.notices,
+                self.settings.accent(Color32::from_rgb(r, g, b)),
+                self.settings.reduced,
+                self.rx.is_none(),
+            ) {
+                self.nav.current = navigation::Page::Services;
+            }
+        }
     }
 }
 fn main() -> eframe::Result {
@@ -672,7 +747,8 @@ mod tests {
         let mut a = Motion::default();
         for i in [0, 1, 2, 3] {
             a.change(i, 0.);
-            assert_eq!(a.dur, [1.5, 1.5, 3.3, 4.][i]);
+            assert!(a.dur <= 0.7);
+            assert_eq!(a.frame(0.29).0, COLORS[i]);
             let (c, x, _, kick, p) = a.frame(5.);
             assert_eq!(c, COLORS[i]);
             assert_eq!(x, XS[i]);
@@ -698,7 +774,7 @@ mod tests {
             let ctx = Context::default();
             let mut app = Desk::new(&ctx, true);
             let size = vec2(1920., 960.) / scale;
-            let rail = navigation::width(Rect::from_min_size(Pos2::ZERO, size));
+            let header = navigation::HEIGHT;
 
             app.nav.current = navigation::Page::Home;
             let mut time = 0.;
@@ -725,8 +801,8 @@ mod tests {
             render(&mut app, vec![]);
             for mode in [2, 0, 3, 1, 0, 2, 3, 3] {
                 let pos = pos2(
-                    rail + (size.x - rail) * (260. + 280. * mode as f32) / 1360.,
-                    581. * size.y / 850.,
+                    size.x * (260. + 280. * mode as f32) / 1360.,
+                    header + 581. * (size.y - header) / 850.,
                 );
                 let start = app.motion.start;
                 let same = app.motion.mode == mode;
@@ -791,12 +867,24 @@ mod tests {
                 frame(app, vec![]);
             }
         };
-        click(&mut app, 80., 260.);
+        click(&mut app, 506., 30.);
+        assert!(app.nav.current == navigation::Page::Power);
+        click(&mut app, 622., 30.);
         assert!(app.nav.current == navigation::Page::Keyboard);
-        click(&mut app, 80., 110.);
+        click(&mut app, 390., 30.);
         assert!(app.nav.current == navigation::Page::Home);
         assert_eq!(app.data.len(), 61);
-        click(&mut app, 1138., 581.);
+        for n in 0..4 {
+            let x = 680. + (n as f32 - 1.5) * 1360. * 0.43 / 4.;
+            click(&mut app, x, 60. + 790. * 466. / 850.);
+            assert_eq!(
+                ctx.data_mut(|d| d.get_temp::<i32>(Id::new("home graphics")))
+                    .unwrap_or(0),
+                n
+            );
+            assert_eq!(app.request.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
+        click(&mut app, 1100., 600.);
         assert_eq!(app.motion.mode, 3);
     }
     #[test]

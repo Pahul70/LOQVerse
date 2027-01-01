@@ -183,9 +183,7 @@ fn apply(state: &mut State, target: Values) {
         state.previous = Some(old);
         state.baseline = target;
         state.draft = target;
-        state.message =
-            "Windows plan updated and values confirmed. Firmware may further limit CPU behavior."
-                .into();
+        state.message = "Saved to your Windows power plan.".into();
     } else {
         let mut restored = true;
         for (i, dc) in writes {
@@ -198,6 +196,161 @@ fn apply(state: &mut State, target: Values) {
         state.message=if restored {"Change failed. Previous plan values restored."}else{"Change failed and restoration could not be confirmed. Refresh and check Windows power settings."}.into();
     }
 }
+const PRESETS: [(&str, &str, u32); 3] = [
+    ("Save power", "Favor battery life", 80),
+    ("Balanced", "Everyday use", 50),
+    ("Faster", "Favor speed", 20),
+];
+
+fn choose(draft: &mut Values, dc: usize, value: u32) {
+    if draft[0][dc].is_some() {
+        draft[0][dc] = Some(value);
+    }
+}
+
+fn controls(ui: &mut Ui, s: &mut State, accent: Color32) {
+    let id = Id::new("processor power source");
+    let mut dc = ui
+        .data_mut(|d| d.get_temp::<usize>(id))
+        .unwrap_or_else(|| usize::from(crate::lenovo::online() == Some(false)));
+    if s.draft.iter().flatten().all(Option::is_none) {
+        ui.label("Windows doesn’t expose CPU preferences on this power plan.");
+        return;
+    }
+    if s.draft.iter().all(|row| row[dc].is_none()) {
+        dc = 1 - dc;
+    }
+    ui.horizontal(|ui| {
+        for (n, label) in ["Plugged in", "On battery"].iter().enumerate() {
+            if s.draft.iter().any(|r| r[n].is_some()) {
+                ui.selectable_value(&mut dc, n, *label);
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, dc));
+    ui.add_space(10.);
+    if let Some(current) = s.draft[0][dc] {
+        ui.columns(3, |cols| {
+            for (col, (name, help, v)) in cols.iter_mut().zip(PRESETS) {
+                let selected = current == v;
+                let (rect, hit) =
+                    col.allocate_exact_size(vec2(col.available_width(), 86.), Sense::click());
+                let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+                hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+                if hit.clicked() {
+                    choose(&mut s.draft, dc, v);
+                }
+                let k = col.ctx().animate_bool_with_time(
+                    hit.id,
+                    selected || hit.hovered(),
+                    col.style().animation_time,
+                );
+                let p = col.painter();
+                p.rect(
+                    rect,
+                    10.,
+                    Color32::from_gray(21).blend(accent.gamma_multiply(k * 0.11)),
+                    Stroke::new(
+                        1_f32,
+                        if selected {
+                            accent
+                        } else {
+                            Color32::from_gray(55)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    rect.center() - vec2(0., 11.),
+                    Align2::CENTER_CENTER,
+                    name,
+                    FontId::proportional(18.),
+                    crate::FG,
+                );
+                p.text(
+                    rect.center() + vec2(0., 14.),
+                    Align2::CENTER_CENTER,
+                    help,
+                    FontId::proportional(14.),
+                    crate::DIM,
+                );
+            }
+        });
+        if !PRESETS.iter().any(|v| v.2 == current) {
+            ui.label("Using a custom Windows preference.");
+        }
+    }
+    ui.add_space(8.);
+    ui.collapsing("Fine-tune speed and turbo boost", |ui| {
+        if let Some(value) = s.draft[0][dc].as_mut() {
+            ui.label("Lower values favor speed. Higher values save energy.");
+            ui.spacing_mut().slider_width = (ui.available_width() - 105.).clamp(110., 410.);
+            ui.add(Slider::new(value, 0..=100).suffix(" %"));
+        }
+        if let Some(value) = s.draft[1][dc].as_mut() {
+            ui.label("Turbo boost lets the CPU temporarily run faster. It can also increase heat.");
+            ComboBox::from_id_salt(("boost", dc))
+                .selected_text(BOOST[*value as usize])
+                .show_ui(ui, |ui| {
+                    for &v in &s.boost {
+                        ui.selectable_value(value, v, BOOST[v as usize]);
+                    }
+                });
+        }
+    });
+    ui.add_space(8.);
+    if s.draft != s.baseline {
+        for (n, name) in ["Plugged in", "On battery"].iter().enumerate() {
+            if s.draft[0][n] != s.baseline[0][n] {
+                let v = s.draft[0][n].unwrap();
+                let preset = PRESETS.iter().find(|p| p.2 == v).map_or("Custom", |p| p.0);
+                ui.label(format!("{name}  →  {preset}  ·  Energy preference {v}%"));
+            }
+            if s.draft[1][n] != s.baseline[1][n] {
+                ui.label(format!(
+                    "{name}  →  Turbo boost · {}",
+                    BOOST[s.draft[1][n].unwrap() as usize]
+                ));
+            }
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                s.draft != s.baseline,
+                Button::new("Apply changes").fill(accent.gamma_multiply(0.22)),
+            )
+            .clicked()
+        {
+            apply(s, s.draft);
+        }
+        if ui
+            .add_enabled(s.draft != s.baseline, Button::new("Discard"))
+            .clicked()
+        {
+            s.draft = s.baseline;
+        }
+        if let Some(old) = s.previous {
+            if ui.button("Undo last change").clicked() {
+                apply(s, old);
+            }
+        }
+    });
+    if !s.message.is_empty() {
+        ui.label(&s.message);
+    }
+}
+fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(Color32::from_rgb(13, 16, 21))
+        .inner_margin(20)
+        .corner_radius(12.)
+        .stroke(Stroke::new(1_f32, Color32::from_gray(45)))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui);
+        });
+}
 pub fn show(ui: &mut Ui, demo: bool, accent: Color32) -> bool {
     let key = Id::new("cpu policy session");
     let mut state = ui.data_mut(|d| d.get_temp::<State>(key));
@@ -209,59 +362,54 @@ pub fn show(ui: &mut Ui, demo: bool, accent: Color32) -> bool {
         opened = true;
     }
     let mut power = false;
-    ScrollArea::vertical().id_salt("cpu tuning").show(ui,|ui|{
-        Frame::NONE.inner_margin(28).show(ui,|ui|{
-            ui.heading(RichText::new("CPU Undervolting").monospace().size(30.));
-            if let Some(hw)=crate::sensors::win::IDENTITY.get() {ui.weak(&hw.cpu);}
-            ui.add_space(12.);
-            crate::tuning::section(ui,"Voltage controls",accent);
-            crate::voltage_ui::show(ui,demo,accent);
-            ui.add_space(18.);
-            crate::tuning::section(ui,"CPU performance",accent);
-            ui.label("Windows processor policies · active power plan");
-            ui.weak("These settings control performance preference and boost behavior. They do not change voltage offsets.");
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!demo,Button::new("Refresh support")).clicked() {state=snapshot();}
-                power=ui.button("Open power & fans").clicked();
-            });
-            if let Some(s)=&mut state {
-                for i in 0..2 {
-                    if s.draft[i].iter().all(Option::is_none) {continue;}
-                    ui.add_space(14.);
-                    crate::tuning::section(ui,if i==0 {"Energy / performance preference"}else{"Turbo boost policy"},accent);
-                    if i==0 {ui.weak("0 favors performance · 100 favors energy savings");}
-                    for dc in 0..2 {
-                        let Some(value)=s.draft[i][dc].as_mut() else {continue;};
-                        ui.push_id((i,dc),|ui|ui.horizontal(|ui|{
-                            ui.add_sized(vec2(100.,25.),Label::new(if dc==0 {"Plugged in"}else{"On battery"}));
-                            if i==0 {ui.add(Slider::new(value,0..=100).suffix(" %"));}
-                            else {ComboBox::from_id_salt("boost").selected_text(BOOST[*value as usize]).show_ui(ui,|ui|{
-                                for &v in &s.boost {ui.selectable_value(value,v,BOOST[v as usize]);}
-                            });}
-                        }));
-                    }
-                }
-                if s.baseline.iter().flatten().all(Option::is_none) {
-                    ui.weak("No verified processor policy controls are available on this CPU and Windows plan.");
-                }
-                ui.add_space(16.);
-                ui.horizontal(|ui|{
-                    if ui.add_enabled(s.draft!=s.baseline,Button::new("Apply policies")).clicked() {apply(s,s.draft);}
-                    if ui.add_enabled(s.previous.is_some(),Button::new("Restore previous")).clicked() {if let Some(old)=s.previous {apply(s,old);}}
-                    if ui.button("Discard edits").clicked(){s.draft=s.baseline;}
+    ScrollArea::vertical().auto_shrink([false,true]).id_salt("cpu tuning").show(ui,|ui|{
+        Frame::NONE.inner_margin(26).show(ui,|ui|{
+            ui.set_width(ui.available_width().min(980.));
+            ui.heading(RichText::new("CPU tuning").monospace().size(30.));
+            if let Some(hw)=crate::sensors::win::IDENTITY.get(){ui.colored_label(crate::DIM,&hw.cpu);}
+            ui.add_space(16.);
+            card(ui,|ui|{
+                ui.heading("Speed & battery life");
+                ui.label("Choose how Windows balances speed and power. This won’t change CPU voltage.");
+                ui.add_space(10.);
+                if let Some(s)=state.as_mut(){controls(ui,s,accent);}
+                else{ui.label(if demo{"Demo · Windows settings are hidden."}else{"Windows power plan unavailable."});}
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(!demo,Button::new("Refresh").frame(false)).on_hover_text("Reload the Windows plan and clear pending edits").clicked(){state=snapshot();}
+                    ui.colored_label(crate::DIM,"Applied changes stay in your current Windows power plan.");
                 });
-                if !s.message.is_empty(){ui.colored_label(accent,&s.message);}
-                ui.weak("Changes affect the active Windows plan and persist in Windows. Refresh after changing plans. Restore previous is available during this session.");
-            } else {ui.weak(if demo {"Demo · Live controls are hidden."} else {"Windows processor policies unavailable."});}
+            });
+            ui.add_space(14.);
+            card(ui,|ui|{
+                ui.heading("Undervolting");
+                ui.label("Lowering CPU voltage may reduce heat. Too little voltage can freeze or restart Windows.");
+                ui.colored_label(crate::DIM,"Unsure? Leave this alone. The speed controls above work independently.");
+                ui.add_space(8.);
+                ui.collapsing("Advanced voltage controls",|ui|crate::voltage_ui::show(ui,demo,accent));
+            });
+            ui.add_space(14.);
+            power=ui.button("Adjust power limits & fans").clicked();
         });
     });
     ui.data_mut(|d| {
         d.insert_temp(key.with("opened"), opened);
         if let Some(s) = state {
             d.insert_temp(key, s);
+        } else {
+            d.remove::<State>(key);
         }
     });
     power
+}
+#[test]
+fn speed_preset_only_stages_the_selected_source() {
+    let mut draft = [[Some(33), Some(61)], [Some(1), Some(2)]];
+    choose(&mut draft, 1, 80);
+    assert_eq!(draft, [[Some(33), Some(80)], [Some(1), Some(2)]]);
+    draft[0][0] = None;
+    choose(&mut draft, 0, 20);
+    assert_eq!(draft[0][0], None);
 }
 #[test]
 #[ignore = "reads local Windows CPU policies without changing them"]

@@ -125,3 +125,77 @@ impl Energy {
             .all(|&x| self.call(code, x, &mut [0; 4]).is_some())
     }
 }
+
+// Lenovo EnergyDrv smart power interface for systems without readable GameZone modes.
+const SMART_POWER: u32 = 0x8310213c;
+fn decode_its(raw: u32) -> Option<u8> {
+    if raw & 1 == 0 {
+        return None;
+    }
+    match ((raw >> 8) & 15, (raw >> 12) & 15) {
+        (11, 3) => Some(1),
+        (11, 2) => Some(3),
+        (5, _) | (0, 15) | (6..=8, _) | (15, _) | (3, 0..=3) | (13, 1 | 2) => Some(2),
+        (11, _) if raw >> 16 == 1 => Some(2),
+        _ => None,
+    }
+}
+fn its_command(mode: u8) -> Option<u32> {
+    let (function, param) = match mode {
+        1 => (11, 3),
+        2 => (5, 15),
+        3 => (11, 2),
+        _ => return None,
+    };
+    Some(0x100001 | (function << 12) | (param << 16))
+}
+impl Energy {
+    pub fn smart_power() -> Option<Self> {
+        let driver = Self::open()?;
+        let required = 1 | (1 << 21) | (1 << 27);
+        if driver.read(SMART_POWER, 3)? & required != required {
+            return None;
+        }
+        driver.mode()?;
+        Some(driver)
+    }
+    pub fn mode(&self) -> Option<u8> {
+        decode_its(self.read(SMART_POWER, 2)?)
+    }
+    pub fn switch_mode(&self, mode: u8) -> bool {
+        let Some(command) = its_command(mode) else {
+            return false;
+        };
+        let Some(current) = self.mode() else {
+            return false;
+        };
+        if current == mode {
+            return true;
+        }
+        if mode == 3 && crate::lenovo::online() != Some(true) {
+            return false;
+        }
+        if self.read(SMART_POWER, command).is_none() {
+            return false;
+        }
+        for _ in 0..5 {
+            if self.mode() == Some(mode) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        self.mode() == Some(mode)
+    }
+}
+#[test]
+fn smart_power_only_accepts_known_states() {
+    assert_eq!(decode_its(0x3b01), Some(1));
+    assert_eq!(decode_its(0x1f001), Some(2));
+    assert_eq!(decode_its(0x2b01), Some(3));
+    assert_eq!(decode_its(0x2b00), None);
+    assert_eq!(decode_its(0x9901), None);
+    assert_eq!(its_command(255), None);
+    assert_eq!(its_command(1), Some(0x13b001));
+    assert_eq!(its_command(2), Some(0x1f5001));
+    assert_eq!(its_command(3), Some(0x12b001));
+}

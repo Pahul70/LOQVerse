@@ -109,7 +109,12 @@ pub fn loq_model(conn: &WMIConnection) -> Option<String> {
         .ok()?
         .into_iter()
         .next()?;
-    if !pc.manufacturer?.trim().eq_ignore_ascii_case("LENOVO") {
+    if !pc
+        .manufacturer
+        .as_ref()?
+        .trim()
+        .eq_ignore_ascii_case("LENOVO")
+    {
         return None;
     }
     let version = conn
@@ -117,10 +122,24 @@ pub fn loq_model(conn: &WMIConnection) -> Option<String> {
         .ok()
         .and_then(|v| v.into_iter().next())
         .and_then(|v| v.version);
+    model_name(pc, version)
+}
+fn model_name(pc: Computer, version: Option<String>) -> Option<String> {
     let mut family = None;
     for value in [pc.system_family, version, pc.model].into_iter().flatten() {
         let upper = value.trim().to_ascii_uppercase();
         let model = upper.strip_prefix("LENOVO ").unwrap_or(&upper);
+        if matches!(model.len(), 4 | 10) && model.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            match &model[..4] {
+                "83LK" => return Some("15IAX9E".into()),
+                "83S0" => return Some("15ARP10E".into()),
+                _ => (),
+            }
+        }
+        if matches!(model, "15IAX9E" | "15ARP10E") {
+            return Some(model.into());
+        }
+        let model = model.replace(['_', '-'], " ");
         if model == "LOQ" {
             family = Some("LOQ".into());
             continue;
@@ -137,4 +156,22 @@ pub fn loq_model(conn: &WMIConnection) -> Option<String> {
         }
     }
     family
+}
+#[test]
+fn essential_identifiers() {
+    for (v, expected) in [
+        ("83LK", Some("15IAX9E")),
+        ("83S00000US", Some("15ARP10E")),
+        ("Lenovo LOQ Essential 15ARP10", Some("ESSENTIAL 15ARP10")),
+        ("LOQ_15IAX9E", Some("15IAX9E")),
+        ("LENOVO LOQ 15IRX9", Some("15IRX9")),
+        ("IdeaPad", None),
+    ] {
+        let pc = Computer {
+            manufacturer: Some("Lenovo".into()),
+            system_family: None,
+            model: Some(v.into()),
+        };
+        assert_eq!(model_name(pc, None).as_deref(), expected);
+    }
 }

@@ -42,7 +42,7 @@ pub fn settings_link(ui: &mut Ui, label: &str, uri: &str) {
         .data_mut(|d| d.get_temp::<bool>(Id::new("settings launch failed")))
         .unwrap_or(false)
     {
-        ui.weak("Windows Settings could not be opened.");
+        ui.colored_label(crate::DIM, "Windows Settings could not be opened.");
     }
 }
 fn guid(s: &str) -> bool {

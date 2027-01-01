@@ -1,6 +1,11 @@
+pub const TEST: u8 = 16;
+pub const CHECK: u8 = 254;
+pub const CANCEL: u8 = 253;
 pub const COMMAND: u8 = 245;
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub testing: bool,
     pub offsets: [Option<i32>; 2],
     pub message: String,
 }

@@ -73,7 +73,80 @@ fn fan_reading(
     (primary, false)
 }
 
+#[derive(serde::Deserialize)]
+#[allow(non_snake_case)]
+struct GpuRow {
+    Active: bool,
+    ClockID: i32,
+    OCMaxOffset: i32,
+    OCMinOffset: i32,
+    OCOffsetScale: i32,
+    Interval: i32,
+    PStateID: i32,
+}
+
+fn gpu_pair(rows: &[GpuRow]) -> Option<[i32; 2]> {
+    let mut pair = [None; 2];
+    for r in rows.iter().filter(|r| r.Active && r.PStateID == 0) {
+        if r.OCOffsetScale != 1 || r.Interval != 1 || r.OCMinOffset != 0 || r.OCMaxOffset <= 0 {
+            return None;
+        }
+        let slot = pair.get_mut(r.ClockID as usize)?;
+        if slot.replace(r.OCMaxOffset).is_some() {
+            return None;
+        }
+    }
+    Some([pair[0]?, pair[1]?])
+}
+
+pub fn gpu_bounds(conn: &WMIConnection) -> [Option<i32>; 2] {
+    let mut limits = [None; 2];
+    for table in [
+        "LENOVO_GPU_OVERCLOCKING_DATA",
+        "LENOVO_GAMEZONE_GPU_OC_DATA",
+    ] {
+        let Ok(rows) = conn.raw_query::<GpuRow>(format!("SELECT * FROM {table}")) else {
+            continue;
+        };
+        if let Some(pair) = gpu_pair(&rows) {
+            for i in 0..2 {
+                limits[i] = Some(pair[i].min(limits[i].unwrap_or(i32::MAX)));
+            }
+        }
+    }
+    limits
+}
+
+#[test]
+fn gpu_tables_require_unambiguous_p0_rows() {
+    let row = |id, max| GpuRow {
+        Active: true,
+        ClockID: id,
+        OCMaxOffset: max,
+        OCMinOffset: 0,
+        OCOffsetScale: 1,
+        Interval: 1,
+        PStateID: 0,
+    };
+    assert_eq!(gpu_pair(&[row(1, 400), row(0, 200)]), Some([200, 400]));
+    assert_eq!(gpu_pair(&[row(0, 150), row(1, 200)]), Some([150, 200]));
+    assert_eq!(gpu_pair(&[row(0, 200), row(0, 300), row(1, 400)]), None);
+    assert_eq!(gpu_pair(&[row(0, 200)]), None);
+    assert_eq!(
+        gpu_pair(&[
+            row(0, 200),
+            GpuRow {
+                OCOffsetScale: 2,
+                ..row(1, 400)
+            }
+        ]),
+        None
+    );
+}
+
 pub struct Controls {
+    temperatures: Option<[[u16; 10]; 2]>,
+    gpu_max: [Option<i32>; 2],
     fan: Option<FanMethod>,
     ids: [i32; 2],
     custom: bool,
@@ -155,6 +228,8 @@ impl Controls {
             }
         }
         Some(Self {
+            temperatures: custom.then(|| curve_temps(conn)).flatten(),
+            gpu_max: gpu_bounds(conn),
             conn: conn.clone(),
             fan,
             ids,
@@ -245,6 +320,10 @@ impl Controls {
             });
         }
         Snapshot {
+            platform: Platform {
+                gpu_max: self.gpu_max,
+                ..Default::default()
+            },
             limits,
             writable: writable && self.custom && limits.iter().any(Option::is_some),
             ..self.fans()
@@ -312,7 +391,9 @@ impl Controls {
                 },
             )
             .is_ok()
-            && self.policy() == Some(value)
+    }
+    pub fn policy_rejected(&self) -> bool {
+        self.flags.contains(&0x000f0000) && self.read(0x000f0000) == Some(0)
     }
     pub fn extras(&self, p: &mut Platform) {
         p.board = self.read(0x05010000).filter(|t| (1..=125).contains(t));
@@ -345,4 +426,161 @@ fn zero_or_invalid_tachometer_tries_alternate_without_inventing_rpm() {
     assert_eq!(fan_reading(Some(0), || Some(0)), (Some(0), true));
     assert_eq!(fan_reading(Some(-1), || Some(65535)), (None, false));
     assert_eq!(fan_reading(Some(2150), || panic!()), (Some(2150), false));
+}
+
+#[derive(serde::Deserialize)]
+#[allow(non_snake_case)]
+struct ThermalRow {
+    Fan_Id: i32,
+    Sensor_ID: i32,
+    Mode: i32,
+    SensorTable_Data: Vec<u16>,
+}
+fn curve_temps(conn: &WMIConnection) -> Option<[[u16; 10]; 2]> {
+    let rows = conn
+        .raw_query::<ThermalRow>("SELECT * FROM LENOVO_FAN_TABLE_DATA")
+        .ok()?;
+    let read = |fan, sensor| {
+        let mut matches = rows
+            .iter()
+            .filter(|r| r.Mode == 255 && r.Fan_Id == fan && r.Sensor_ID == sensor);
+        let t: [u16; 10] = matches
+            .next()?
+            .SensorTable_Data
+            .as_slice()
+            .try_into()
+            .ok()?;
+        (matches.next().is_none() && t[0] > 0 && t[9] <= 125 && t.is_sorted()).then_some(t)
+    };
+    Some([read(1, 4)?, read(2, 5)?])
+}
+#[derive(serde::Serialize)]
+#[allow(non_snake_case)]
+struct ReadCurve {
+    FanID: u8,
+    SensorID: u8,
+}
+#[derive(serde::Deserialize)]
+#[allow(non_snake_case)]
+struct Levels {
+    FanTable: Vec<u32>,
+    FanTableSize: u32,
+}
+fn packet(levels: [u8; 10]) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    bytes[0] = 1;
+    bytes[2] = 10;
+    for (i, v) in levels.into_iter().enumerate() {
+        bytes[6 + 2 * i] = v;
+    }
+    bytes
+}
+impl Controls {
+    pub fn curve(&self) -> Option<Curve> {
+        let [cpu, gpu] = self.temperatures?;
+        let result = self
+            .conn
+            .exec_instance_method::<FanMethod, _, Levels>(
+                "Fan_Get_Table",
+                &self.fan.as_ref()?.path,
+                ReadCurve {
+                    FanID: 1,
+                    SensorID: 1,
+                },
+            )
+            .ok()?;
+        if result.FanTableSize != 10
+            || result.FanTable.len() != 10
+            || result.FanTable.iter().any(|v| *v > 10)
+        {
+            return None;
+        }
+        let levels = std::array::from_fn(|i| result.FanTable[i] as u8);
+        unpack(pack(levels)?)?;
+        Some(Curve { levels, cpu, gpu })
+    }
+    fn send_curve(&self, levels: [u8; 10]) -> Option<()> {
+        use windows::{
+            core::{w, BSTR},
+            Win32::System::Variant::InitVariantFromBuffer,
+        };
+        let bytes = packet(levels);
+        let path = BSTR::from(self.fan.as_ref()?.path.as_str());
+        // WMI expects a VT_ARRAY | VT_UI1, which the scalar serializer cannot create.
+        unsafe {
+            let mut class = None;
+            self.conn
+                .svc
+                .GetObject(
+                    &BSTR::from("LENOVO_FAN_METHOD"),
+                    Default::default(),
+                    None,
+                    Some(&mut class),
+                    None,
+                )
+                .ok()?;
+            let mut signature = None;
+            class?
+                .GetMethod(
+                    w!("Fan_Set_Table"),
+                    Default::default(),
+                    &mut signature,
+                    std::ptr::null_mut(),
+                )
+                .ok()?;
+            let input = signature?.SpawnInstance(Default::default()).ok()?;
+            let variant = InitVariantFromBuffer(bytes.as_ptr().cast(), 64).ok()?;
+            input.Put(w!("FanTable"), 0, &variant, 0).ok()?;
+            self.conn
+                .svc
+                .ExecMethod(
+                    &path,
+                    &BSTR::from("Fan_Set_Table"),
+                    Default::default(),
+                    None,
+                    &input,
+                    None,
+                    None,
+                )
+                .ok()
+        }
+    }
+    pub fn apply_curve(&self, value: i32, baseline: i32, writable: impl Fn() -> bool) -> u8 {
+        let (Some(new), Some(old)) = (unpack(value), unpack(baseline)) else {
+            return 0;
+        };
+        let current = || self.curve().map(|v| v.levels);
+        let allowed = || {
+            self.custom
+                && self.snapshot(true).limits[9].is_some_and(|l| l.current == 0)
+                && writable()
+        };
+        if new == old || current() != Some(old) || !allowed() {
+            return 0;
+        }
+        let verify = |expected| {
+            (0..2).all(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                writable() && current() == Some(expected)
+            })
+        };
+        if self.send_curve(new).is_some() && verify(new) {
+            return 1;
+        }
+        if !allowed() {
+            return 3;
+        }
+        match current() {
+            Some(v) if v == old && verify(old) => 2,
+            Some(v) if v == new && writable() && self.send_curve(old).is_some() && verify(old) => 2,
+            _ => 3,
+        }
+    }
+}
+#[test]
+fn fan_packet_layout() {
+    let b = packet(FLOOR);
+    assert_eq!(&b[..8], &[1, 0, 10, 0, 0, 0, 1, 0]);
+    assert_eq!(b[24], 8);
+    assert_eq!(&b[25..], &[0; 39]);
 }

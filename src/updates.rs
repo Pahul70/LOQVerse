@@ -222,7 +222,10 @@ impl Updates {
 
     pub fn show(&mut self, ui: &mut Ui, s: &mut Settings) -> bool {
         ui.label(format!("Installed build   {INSTALLED}"));
-        ui.weak("Checks public GitHub releases. Downloads open in your browser.");
+        ui.colored_label(
+            crate::DIM,
+            "Checks public GitHub releases. Downloads open in your browser.",
+        );
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Release source");
@@ -277,7 +280,10 @@ impl Updates {
             }
         });
         if !valid(&s.repo) {
-            ui.weak("Invalid release source. Select the official repository.");
+            ui.colored_label(
+                crate::DIM,
+                "Invalid release source. Select the official repository.",
+            );
         } else if !changed {
             if ui
                 .add_enabled(self.pending.is_none(), Button::new("Check now"))
@@ -286,9 +292,9 @@ impl Updates {
                 self.start(ui.ctx(), s);
             }
             if self.pending.is_some() {
-                ui.weak("Checking GitHub…");
+                ui.colored_label(crate::DIM, "Checking GitHub…");
             } else if let Some(message) = self.error {
-                ui.weak(message);
+                ui.colored_label(crate::DIM, message);
             } else if let Some(cache) = self
                 .cache
                 .as_ref()
@@ -305,7 +311,7 @@ impl Updates {
                         ui.label("You're up to date.");
                     }
                     None => {
-                        ui.weak("No matching versioned releases yet.");
+                        ui.colored_label(crate::DIM, "No matching versioned releases yet.");
                     }
                 }
             }

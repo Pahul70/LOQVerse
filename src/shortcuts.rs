@@ -108,7 +108,7 @@ pub fn show(ui: &mut Ui, s: &mut Settings) -> bool {
             )
             .changed();
     }
-    ui.weak("Only Lenovo utility events can be assigned. Lenovo Hotkeys can also respond. Avoid duplicate actions.");
+    ui.colored_label(crate::DIM, "Only Lenovo utility events can be assigned. Lenovo Hotkeys can also respond. Avoid duplicate actions.");
     ui.horizontal_wrapped(|ui| {
         for (i, key) in KEYS.iter().enumerate() {
             ui.vertical(|ui| {

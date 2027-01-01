@@ -9,7 +9,7 @@ struct Meter {
     support_capabilities: Option<u32>,
     unit_modifier: Option<i32>,
 }
-struct Counter {
+pub(crate) struct Counter {
     query: isize,
     counter: isize,
     scale: f32,
@@ -22,7 +22,7 @@ impl Drop for Counter {
     }
 }
 impl Counter {
-    fn open(path: &str, scale: f32) -> Option<Self> {
+    pub(crate) fn open(path: &str, scale: f32) -> Option<Self> {
         let mut query = 0;
         let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
         unsafe {
@@ -41,7 +41,7 @@ impl Counter {
             Some(c)
         }
     }
-    fn watts(&self) -> Option<f32> {
+    pub(crate) fn watts(&self) -> Option<f32> {
         unsafe {
             let mut data = std::mem::zeroed();
             if PdhCollectQueryData(self.query) != 0
@@ -60,7 +60,7 @@ impl Counter {
         }
     }
 }
-fn instances(kind: &str) -> Vec<(String, String)> {
+pub(crate) fn instances(kind: &str) -> Vec<(String, String)> {
     let pattern = format!(r"\{kind}(*)\Power");
     let pattern: Vec<_> = pattern.encode_utf16().chain([0]).collect();
     let mut size = 0;
@@ -137,13 +137,23 @@ impl Sources {
                 out.fallback = Counter::open(path, 0.001);
             }
         }
-        if let Some((path, _)) = paths.iter().find(|(_, n)| {
+        let mut system = paths.iter().filter(|(_, n)| {
             matches!(
                 n.as_str(),
-                "rapl_package0_psys" | "rapl_psys" | "psys" | "platform_power"
+                "rapl_package0_psys"
+                    | "rapl_psys"
+                    | "psys"
+                    | "platform_power"
+                    | "total_system_power"
+                    | "system_power"
+                    | "platform power"
+                    | "total system power"
             )
-        }) {
-            out.platform = Counter::open(path, 0.001);
+        });
+        if let Some((path, _)) = system.next() {
+            if system.next().is_none() {
+                out.platform = Counter::open(path, 0.001);
+            }
         }
         out
     }

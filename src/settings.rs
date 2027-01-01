@@ -222,9 +222,6 @@ impl Settings {
             }
         }
     }
-    pub fn system_tab(&self, ctx: &Context) -> bool {
-        ctx.data_mut(|d| d.get_temp::<usize>(Id::new("settings category"))) == Some(4)
-    }
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -430,7 +427,7 @@ impl Settings {
 
                     ui.data_mut(|d| d.insert_temp(id, path));
                     if self.message.starts_with("Choose") {
-                        ui.weak(&self.message);
+                        ui.colored_label(crate::DIM, &self.message);
                     }
                 }
                 ui.add_space(10.);
@@ -482,7 +479,7 @@ impl Settings {
             if !preview && tab == 3 {
                 section(ui, "Smart keys & notifications");
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Preview mode icons");
+                    ui.colored_label(crate::DIM, "Preview mode icons");
                     for (i, name) in ["Quiet", "Balanced", "Performance", "Custom"]
                         .into_iter()
                         .enumerate()
@@ -520,29 +517,24 @@ impl Settings {
 
                 let code = crate::osd::KEY.load(std::sync::atomic::Ordering::Relaxed);
 
-                ui.weak(format!(
-                    "Last event   {}    /    Lenovo utility code   {}",
-                    names
-                        .get(match last {
-                            60 => 8,
-                            144 => 9,
-                            i => i as usize,
-                        })
-                        .unwrap_or(&"—"),
-                    if code == 0 {
-                        "—".into()
-                    } else {
-                        code.to_string()
-                    }
-                ));
-            }
-            if tab == 4 {
-                section(ui, "Lenovo software");
-                if preview {
-                    ui.weak("Available in the installed app.");
-                } else {
-                    crate::tuning::overlay_control(ui, false);
-                }
+                ui.colored_label(
+                    crate::DIM,
+                    format!(
+                        "Last event   {}    /    Lenovo utility code   {}",
+                        names
+                            .get(match last {
+                                60 => 8,
+                                144 => 9,
+                                i => i as usize,
+                            })
+                            .unwrap_or(&"—"),
+                        if code == 0 {
+                            "—".into()
+                        } else {
+                            code.to_string()
+                        }
+                    ),
+                );
             }
             if tab == 2 {
                 section(ui, "Monitoring");
@@ -613,7 +605,10 @@ impl Settings {
                 });
             }
             if tab == 3 && preview {
-                ui.weak("Smart keys and power plans are available in the installed app.");
+                ui.colored_label(
+                    crate::DIM,
+                    "Smart keys and power plans are available in the installed app.",
+                );
             }
             if !preview && tab == 3 {
                 section(ui, "Power & smart keys");
@@ -627,7 +622,7 @@ impl Settings {
                     !busy,
                 );
                 if !msg.is_empty() {
-                    ui.weak(msg);
+                    ui.colored_label(crate::DIM, msg);
                 }
                 switch!(
                     sync,
@@ -674,7 +669,7 @@ impl Settings {
                         }
                     });
 
-                    ui.weak("Only the installed LOQ-Verse directory is changed. Open a new terminal afterward.");
+                    ui.colored_label(crate::DIM, "Only the installed LOQ-Verse directory is changed. Open a new terminal afterward.");
                 }
             }
             if tab == 4 {
@@ -747,6 +742,7 @@ impl Settings {
             ui.add_space(30.);
         };
         ScrollArea::vertical()
+            .auto_shrink([false, true])
             .id_salt(("preferences", tab))
             .show(ui, |ui| {
                 Frame::NONE
@@ -790,9 +786,12 @@ fn toggle(ui: &mut Ui, title: &str, detail: &str, value: &mut bool, accent: Colo
         *value = !*value;
     }
     let p = ui.painter();
-    if response.hovered() {
-        p.rect_filled(r, 3., Color32::from_white_alpha(8));
-    }
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("row"),
+        response.hovered(),
+        ui.style().animation_time,
+    );
+    p.rect_filled(r, 6., Color32::from_white_alpha((10. * hover) as u8));
     p.hline(
         r.x_range(),
         r.bottom(),
@@ -819,20 +818,12 @@ fn toggle(ui: &mut Ui, title: &str, detail: &str, value: &mut bool, accent: Colo
     p.rect_filled(
         Rect::from_center_size(center, vec2(42., 18.)),
         11.,
-        if *value {
-            accent
-        } else {
-            Color32::from_gray(48)
-        },
+        Color32::from_gray(48).blend(accent.gamma_multiply(t)),
     );
     p.circle_filled(
-        center + vec2(24. * t - 12., 0.),
+        center + vec2(24. * crate::smooth(t) - 12., 0.),
         6.,
-        if *value {
-            Color32::from_gray(15)
-        } else {
-            Color32::WHITE
-        },
+        Color32::from_gray((255. - 240. * t) as u8),
     );
     response.clicked()
 }
@@ -879,4 +870,30 @@ fn foreground(mode: u8, games: &str) -> bool {
             .split(',')
             .any(|v| !v.trim().is_empty() && v.trim().eq_ignore_ascii_case(name))
     }
+}
+pub fn services(ui: &mut Ui, preview: bool, accent: Color32) {
+    ScrollArea::vertical().auto_shrink([false,true]).id_salt("services").show(ui,|ui|{
+ Frame::NONE.inner_margin(28).show(ui,|ui|{
+ ui.heading(RichText::new("Services").monospace().size(32.).color(super::FG));
+ let section=|ui:&mut Ui,label:&str|{ui.add_space(18.);crate::tuning::section(ui,label,accent);ui.add_space(6.);};section(ui, "Helper startup check");
+                let summary = crate::tuning::current().0.platform.startup;
+                if !preview && !summary.is_empty() {
+                    ui.label(summary);
+                } else {
+                    ui.colored_label(crate::DIM,
+                        "Startup details unavailable. Check that the matching helper is installed.",
+                    );
+                }
+                section(ui, "Tuning tools");
+                if !preview {
+                    crate::voltage_ui::tools_panel(ui, accent);
+                }
+                section(ui, "Lenovo services");
+                if preview {
+                    ui.colored_label(crate::DIM, "Available in the installed app.");
+                } else {
+                    ui.colored_label(crate::DIM, "Vantage and ImController can reapply power profiles. Hotkeys can duplicate overlays. Disable only if you see a conflict.");
+                    crate::tuning::overlay_control(ui, false);
+                }
+            });});
 }

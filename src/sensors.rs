@@ -6,6 +6,8 @@ pub struct Sample {
     pub temp: Option<f32>,
     pub online: Option<bool>,
     pub input: Option<f32>,
+    pub system: Option<f32>,
+    pub system_source: &'static str,
     pub mode: Option<usize>,
     pub rejected: bool,
 }
@@ -67,7 +69,8 @@ pub fn demo(n: usize) -> Sample {
         memory: Some((12., 32.)),
         disk: Some((284., 182.)),
         temp: Some(41.),
-        input: Some(98.4),
+        system: Some(95. + 0.18 * a + 0.75 * b),
+        system_source: "Demo",
         ..Default::default()
     }
 }
@@ -383,7 +386,8 @@ pub mod win {
         let com = COMLibrary::new().ok();
         let cpu = com.and_then(Lenovo::new);
         let meter = PackagePower::new();
-        let input = com.and_then(native::input_meter);
+        let mut local_meters = None;
+        let mut domains = None;
         let disks = com.and_then(|com| system_disks(com, &drive));
         if let Some(conn) = com.and_then(|c| WMIConnection::new(c.into()).ok()) {
             let model =
@@ -467,6 +471,7 @@ pub mod win {
 
         loop {
             if crate::tray::background() {
+                domains = None;
                 gpu = None;
                 gpu_enabled = false;
                 monitor.pause();
@@ -544,8 +549,13 @@ pub mod win {
                         match (row.Name.as_str(), row.SensorType.as_str()) {
                             ("CPU Package", "Temperature") => s.metrics[0][1] = value,
                             ("CPU Package", "Power") => s.metrics[0][2] = value,
-                            (name, "Power") if crate::hwinfo::input_label(name) => {
-                                if let Some(v) = value {
+                            (name, "Power")
+                                if !name.to_ascii_lowercase().contains("serial")
+                                    && (monitor::POWER_PAGE.load(Relaxed)
+                                        || crate::hwinfo::input_label(name)
+                                        || monitor::system_label(name)) =>
+                            {
+                                if let Some(v) = value.filter(|v| (0.0..=500.).contains(v)) {
                                     stats
                                         .power
                                         .push((format!("LibreHardwareMonitor · {name}"), v));
@@ -580,17 +590,27 @@ pub mod win {
 
             s.rejected = failed;
             s.online = online();
-            if let Some([watts, platform]) = bridge.input() {
-                if let Some(w) = platform {
-                    stats
-                        .power
-                        .push(("Windows · Platform power (PSYS)".into(), w));
-                }
-                if s.online == Some(true) {
-                    s.input = watts;
-                }
-            } else if s.online == Some(true) {
-                s.input = input.as_ref().and_then(PackagePower::watts);
+            let [mut watts, mut platform] = bridge.input().unwrap_or_default();
+            if platform.is_none() || (s.online == Some(true) && watts.is_none()) {
+                let [ac, total] = local_meters
+                    .get_or_insert_with(|| com.map(crate::input::Sources::new).unwrap_or_default())
+                    .sample();
+                watts = watts.or((ac > 0.).then_some(ac));
+                platform = platform.or((total > 0.).then_some(total));
+            }
+            if s.online == Some(true) {
+                s.input = watts;
+            }
+            if let Some(w) = platform {
+                s.system = Some(w);
+                s.system_source = "Platform energy meter (PSYS)";
+            }
+            if monitor::POWER_PAGE.load(Relaxed) {
+                domains
+                    .get_or_insert_with(crate::domains::Domains::open)
+                    .append(&mut stats.power);
+            } else {
+                domains = None;
             }
             s.metrics[0][1] = temp
                 .or_else(|| cpu.as_ref().and_then(Lenovo::temperature))

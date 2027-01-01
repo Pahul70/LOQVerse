@@ -19,7 +19,7 @@ fn temp(v: Option<f32>, f: bool) -> String {
         if f { " °F" } else { " °C" },
     )
 }
-fn card(ui: &mut Ui, title: &str, a: Color32, body: impl FnOnce(&mut Ui)) {
+pub(crate) fn card(ui: &mut Ui, title: &str, a: Color32, body: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(Color32::from_rgb(10, 12, 15))
         .stroke(Stroke::new(1_f32, Color32::from_rgb(39, 43, 50)))
@@ -136,7 +136,7 @@ fn tiles(ui: &mut Ui, s: Sample, b: &Stats, t: &Snapshot, a: Color32, f: bool) {
                 ("Board", temp(t.platform.board.map(|n| n as f32), f)),
                 ("Battery", temp(t.platform.battery_temp, f)),
                 ("Flow", number(b.rate, " W")),
-                ("Input", number(s.input, " W")),
+                ("System power", number(s.system, " W")),
             ],
         ),
         (
@@ -225,7 +225,7 @@ fn battery(ui: &mut Ui, s: Sample, b: &Stats, t: &Snapshot, a: Color32, f: bool)
             });
         }
     });
-    ui.weak("Positive watts mean charging. Negative watts mean discharging. Extremes cover this monitoring session.");
+    ui.colored_label(crate::DIM, "Positive watts mean charging. Negative watts mean discharging. Extremes cover this monitoring session.");
 }
 fn report(s: Sample, b: &Stats, t: &Snapshot, f: bool) -> Vec<(String, String)> {
     let mut lines = vec![("LOQ-Verse".into(), env!("CARGO_PKG_VERSION").into())];
@@ -277,7 +277,16 @@ fn report(s: Sample, b: &Stats, t: &Snapshot, f: bool) -> Vec<(String, String)> 
             }
             .into(),
         ),
-        ("Input power".into(), number(s.input, " W")),
+        ("System power".into(), number(s.system, " W")),
+        (
+            "System meter".into(),
+            if s.system.is_some() {
+                s.system_source.into()
+            } else {
+                "Unavailable".into()
+            },
+        ),
+        ("Adapter input".into(), number(s.input, " W")),
         (
             "Meter".into(),
             if b.source.is_empty() {
@@ -360,7 +369,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
         _ => return,
     };
     let width = ui.available_width();
-    ScrollArea::vertical().id_salt(section).show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false,true]).id_salt(section).show(ui, |ui| {
         Frame::NONE.inner_margin(26.).show(ui, |ui| {
             ui.set_width(width - 62.);
             ui.spacing_mut().item_spacing = vec2(12., 7.);
@@ -375,7 +384,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                 }
             });
             if demo {
-                ui.weak("Demo · Hardware controls unavailable");
+                ui.colored_label(crate::DIM, "Demo · Hardware controls unavailable");
             }
             if (settings.notify || msg.contains("unconfirmed")) && !msg.is_empty() {
                 ui.colored_label(a, msg);
@@ -401,9 +410,9 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                         if ui.checkbox(&mut settings.gpu, "Monitor NVIDIA GPU").changed() {
                             settings.save();
                         }
-                        crate::graphics::clocks(ui, &b, enabled && settings.gpu && settings.advanced, s.online == Some(true));
+                        ui.collapsing("Advanced · GPU overclocking",|ui| crate::graphics::clocks(ui, &b, enabled && settings.gpu && settings.advanced, s.online == Some(true),t.platform.gpu_max));
 
-                        ui.weak("Polling can keep a discrete GPU awake. Turn it off to let Windows manage idle power.");
+                        ui.colored_label(crate::DIM, "Polling can keep a discrete GPU awake. Turn it off to let Windows manage idle power.");
 
                         if !demo {
                             crate::windows_settings::settings_link(ui, "Graphics preferences", "ms-settings:display-advancedgraphics");
@@ -426,9 +435,9 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                         if t.platform.controls[3].is_some() {
                             let names = ["Off", "Low", "High", "Maximum"];
                             control(ui, &t, 3, "White backlight", &names[..=(t.platform.white_max.clamp(1, 3) as usize)], enabled);
-                            ui.weak("Single zone · White backlight across the keyboard");
+                            ui.colored_label(crate::DIM, "Single zone · White backlight across the keyboard");
                         } else {
-                            ui.weak("No supported lighting controller reported. Try Fn + Space for firmware lighting.");
+                            ui.colored_label(crate::DIM, "No supported lighting controller reported. Try Fn + Space for firmware lighting.");
                         }
                     });
                 }
@@ -469,13 +478,13 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                             });
                     });
                     card(ui, "Power sources", a, |ui| {
-                        ui.weak("Only an explicit input reading is used for charger watts. These other power channels are shown for identification.");
+                        ui.colored_label(crate::DIM, "System power measures laptop use. Adapter input can also include battery charging.");
 
                         for (n, w) in &b.power {
                             row(ui, n, format!("{w:.1} W"));
                         }
                         if b.power.is_empty() {
-                            ui.label("No shared readings. Enable Shared Memory Support in HWiNFO Sensors if available.");
+                            ui.label("No additional shared sensors detected.");
                         }
                     });
                 }
@@ -493,7 +502,7 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
                     control(ui, &t, 6, "Instant boot on USB-C", on, enabled);
                     control(ui, &t, 4, "Flip to start", on, enabled);
                     if t.platform.controls[..7].iter().enumerate().all(|(i, v)| i == 3 || v.is_none()) {
-                        ui.weak("No compatible charging or startup controls reported.");
+                        ui.colored_label(crate::DIM, "No compatible charging or startup controls reported.");
                     }
                     if !demo {
                         crate::windows_settings::settings_link(ui, "Windows power & battery", "ms-settings:powersleep");

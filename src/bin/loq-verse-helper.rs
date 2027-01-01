@@ -2,6 +2,8 @@
 #[cfg(windows)]
 #[path = "../clocks.rs"]
 mod clocks;
+#[path = "../conflicts.rs"]
+mod conflicts;
 #[cfg(windows)]
 #[path = "../energy.rs"]
 mod energy;

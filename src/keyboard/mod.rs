@@ -288,7 +288,7 @@ impl Keyboard {
         );
         let board_rect = l.rect(130., 82., 1100., 323.);
         board::paint(ui.painter(), board_rect, colors, self.zone);
-        let bw = (board_rect.width() / 1014.).min(board_rect.height() / 315.) * 1014.;
+        let bw = (board_rect.width() / 1014.).min(board_rect.height() / 335.) * 1014.;
         for i in 0..4 {
             let hit = Rect::from_min_size(
                 pos2(
@@ -484,12 +484,15 @@ impl Keyboard {
                 for (i, e) in ALL.into_iter().enumerate() {
                     if i == 0 || i == 5 || i == 13 || i == 19 {
                         ui.separator();
-                        ui.weak(match i {
-                            0 => "Keyboard",
-                            5 => "Animated",
-                            13 => "Interactive",
-                            _ => "Editor",
-                        });
+                        ui.colored_label(
+                            crate::DIM,
+                            match i {
+                                0 => "Keyboard",
+                                5 => "Animated",
+                                13 => "Interactive",
+                                _ => "Editor",
+                            },
+                        );
                     }
                     if ui.selectable_value(&mut p.effect, e, e.name()).changed() {
                         p.style = 0;

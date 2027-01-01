@@ -69,8 +69,23 @@ fn legacy_set(i: usize) -> &'static [u8] {
         b"nvmlDeviceSetMemClkVfOffset\0"
     }
 }
-fn limit(i: usize, max: i32) -> i32 {
-    max.min(if i == 0 { 100 } else { 250 })
+pub fn limit(i: usize, driver: i32, firmware: Option<i32>) -> i32 {
+    let cap = match (i, firmware) {
+        (0, Some(v)) => v.min(200),
+        (1, Some(v)) => v.min(400),
+        (0, None) => 100,
+        (1, None) => 200,
+        _ => 0,
+    };
+    driver.min(cap).max(0)
+}
+#[test]
+fn offset_bounds() {
+    assert_eq!(limit(0, 300, Some(150)), 150);
+    assert_eq!(limit(1, 900, Some(200)), 200);
+    assert_eq!(limit(0, 80, Some(150)), 80);
+    assert_eq!(limit(1, 900, None), 200);
+    assert_eq!(limit(1, 900, Some(9999)), 400);
 }
 #[allow(dead_code)]
 pub unsafe fn inspect(lib: &Library, dev: Device) -> [Option<Limits>; 2] {
@@ -80,28 +95,25 @@ pub unsafe fn inspect(lib: &Library, dev: Device) -> [Option<Limits>; 2] {
     [0, 1].map(|i| {
         read(lib, dev, i).map(|(v, _)| Limits {
             current: v.mhz,
-            ceiling: limit(i, v.max),
+            ceiling: v.max,
         })
     })
 }
 #[allow(dead_code)]
-pub fn apply(i: usize, baseline: i32, value: i32) -> bool {
-    if i > 1 || value < 0 || value > limit(i, i32::MAX) {
-        return false;
-    }
+fn with_device<R: Default>(f: impl FnOnce(&Library, Device) -> R) -> R {
     unsafe {
         let Ok(lib) = Library::load_with_flags(
             "nvml.dll",
             windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
         ) else {
-            return false;
+            return R::default();
         };
         type Call = unsafe extern "C" fn() -> i32;
         let Ok(end) = lib.get::<Call>(b"nvmlShutdown\0") else {
-            return false;
+            return R::default();
         };
         if !lib.get::<Call>(b"nvmlInit_v2\0").is_ok_and(|f| f() == 0) {
-            return false;
+            return R::default();
         }
         let result = (|| {
             let mut dev = std::ptr::null_mut();
@@ -113,34 +125,48 @@ pub fn apply(i: usize, baseline: i32, value: i32) -> bool {
                     .is_ok_and(|f| f(0, &mut dev) == 0)
                 || dev.is_null()
             {
-                return false;
+                return R::default();
             }
-            let Some((info, modern)) = read(&lib, dev, i) else {
-                return false;
-            };
-            if baseline != info.mhz || value > limit(i, info.max) {
-                return false;
-            }
-            let set = |v| {
-                if modern {
-                    let mut next = Offset { mhz: v, ..info };
-                    lib.get::<Query>(b"nvmlDeviceSetClockOffsets\0")
-                        .is_ok_and(|f| f(dev, &mut next) == 0)
-                } else {
-                    lib.get::<Write>(legacy_set(i))
-                        .is_ok_and(|f| f(dev, v) == 0)
-                }
-            };
-            if !set(value) {
-                return false;
-            }
-            if read(&lib, dev, i).is_some_and(|(v, _)| v.mhz == value) {
-                return true;
-            }
-            let _ = set(baseline);
-            false
+            f(&lib, dev)
         })();
         end();
         result
     }
+}
+
+#[allow(dead_code)]
+pub fn startup_limits() -> [Option<Limits>; 2] {
+    with_device(|lib, dev| unsafe { inspect(lib, dev) })
+}
+#[allow(dead_code)]
+pub fn apply(i: usize, baseline: i32, value: i32, firmware: Option<i32>) -> bool {
+    if i > 1 || value < 0 || value > limit(i, i32::MAX, firmware) {
+        return false;
+    }
+    with_device(|lib, dev| unsafe {
+        let Some((info, modern)) = read(lib, dev, i) else {
+            return false;
+        };
+        if baseline != info.mhz || value > limit(i, info.max, firmware) {
+            return false;
+        }
+        let set = |v| {
+            if modern {
+                let mut next = Offset { mhz: v, ..info };
+                lib.get::<Query>(b"nvmlDeviceSetClockOffsets\0")
+                    .is_ok_and(|f| f(dev, &mut next) == 0)
+            } else {
+                lib.get::<Write>(legacy_set(i))
+                    .is_ok_and(|f| f(dev, v) == 0)
+            }
+        };
+        if !set(value) {
+            return false;
+        }
+        if read(lib, dev, i).is_some_and(|(v, _)| v.mhz == value) {
+            return true;
+        }
+        let _ = set(baseline);
+        false
+    })
 }

@@ -230,7 +230,7 @@ pub fn show(ui: &mut Ui, accent: Color32, stats: &crate::monitor::Stats) {
             } else if v != b {
                 ui.data_mut(|d| d.insert_temp(bid, v));
             }
-            ui.weak(format!("Current {b}%"));
+            ui.colored_label(crate::DIM, format!("Current {b}%"));
         });
         let ready = ui
             .data_mut(|d| d.get_temp::<bool>(bid.with("all")))
@@ -252,7 +252,10 @@ pub fn show(ui: &mut Ui, accent: Color32, stats: &crate::monitor::Stats) {
                 }
             });
         }
-        ui.weak(*crate::windows_settings::BRIGHTNESS.lock().unwrap());
+        ui.colored_label(
+            crate::DIM,
+            *crate::windows_settings::BRIGHTNESS.lock().unwrap(),
+        );
     }
     ui.horizontal(|ui| {
         crate::windows_settings::settings_link(

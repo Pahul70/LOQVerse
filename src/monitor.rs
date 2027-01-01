@@ -10,6 +10,7 @@ use std::{
 use wmi::{COMLibrary, WMIConnection};
 pub static INTERVAL: AtomicU32 = AtomicU32::new(1);
 pub static ADVANCED: AtomicBool = AtomicBool::new(false);
+pub static POWER_PAGE: AtomicBool = AtomicBool::new(false);
 pub static SHARE: AtomicBool = AtomicBool::new(false);
 pub static LOG: AtomicU32 = AtomicU32::new(0);
 pub static GPU: AtomicBool = AtomicBool::new(true);
@@ -17,6 +18,7 @@ pub static RGB: OnceLock<bool> = OnceLock::new();
 pub static LIVE: Mutex<Option<Stats>> = Mutex::new(None);
 #[derive(Clone, Default)]
 pub struct Stats {
+    pub observed: Option<Instant>,
     pub clocks: [Option<crate::clocks::Limits>; 2],
     pub percent: Option<f32>,
     pub charging: Option<bool>,
@@ -195,6 +197,23 @@ impl Monitor {
                 }
             }
         }
+        if s.system.is_none() {
+            if let Some((name, w)) = system_sensor(&stats.power) {
+                s.system = Some(w);
+                s.system_source = if name.starts_with("HWiNFO") {
+                    "HWiNFO · system power"
+                } else {
+                    "LibreHardwareMonitor · system power"
+                };
+            } else if s.online == Some(false) {
+                s.system = battery_draw()
+                    .or_else(|| stats.rate.map(|w| -w).filter(|v| (0.5..=500.).contains(v)));
+                if s.system.is_some() {
+                    s.system_source = "Battery discharge";
+                }
+            }
+        }
+        stats.observed = Some(Instant::now());
         let share = SHARE.load(Relaxed);
         if share {
             let (snapshot, ..) = crate::tuning::current();
@@ -218,6 +237,59 @@ impl Monitor {
         self.last = stats.clone();
         *LIVE.lock().unwrap() = Some(stats);
     }
+}
+pub fn system_label(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "total system power"
+            | "system power"
+            | "platform power"
+            | "platform power (psys)"
+            | "psys"
+            | "system power (psys)"
+            | "total system power (psys)"
+    )
+}
+fn system_sensor(rows: &[(String, f32)]) -> Option<(&str, f32)> {
+    let mut candidates = rows.iter().filter(|(name, w)| {
+        system_label(name.rsplit(" · ").next().unwrap_or_default()) && (0.5..=500.).contains(w)
+    });
+    let (name, w) = candidates.next()?;
+    candidates.next().is_none().then_some((name, *w))
+}
+fn battery_draw() -> Option<f32> {
+    use windows_sys::Win32::System::Power::*;
+    let mut state: SYSTEM_BATTERY_STATE = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        CallNtPowerInformation(
+            SystemBatteryState,
+            std::ptr::null(),
+            0,
+            std::ptr::from_mut(&mut state).cast(),
+            size_of::<SYSTEM_BATTERY_STATE>() as u32,
+        )
+    };
+    let w = -(state.Rate as i32 as f32) / 1000.;
+    (result == 0
+        && state.AcOnLine == 0
+        && state.BatteryPresent != 0
+        && state.Discharging != 0
+        && state.Charging == 0
+        && (0.5..=500.).contains(&w))
+    .then_some(w)
+}
+#[test]
+fn system_meter_must_be_explicit_and_unique() {
+    let mut rows = vec![
+        ("CPU Package".into(), 30.),
+        ("GPU Power".into(), 40.),
+        ("AC input power".into(), 100.),
+    ];
+    assert_eq!(system_sensor(&rows), None);
+    rows.push(("HWiNFO · Total System Power".into(), 82.));
+    assert_eq!(system_sensor(&rows).unwrap().1, 82.);
+    rows.push(("PSYS".into(), 90.));
+    assert_eq!(system_sensor(&rows), None);
 }
 pub fn folder() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LOQ-Verse")

@@ -23,7 +23,37 @@ fn trace(p: &Painter, points: &[Pos2], color: Color32) {
     p.add(Shape::line(points.to_vec(), Stroke::new(1_f32, color)));
 }
 
-fn dial(p: &Painter, c: Pos2, r: f32, usage: Option<f32>, name: &str, temp: &str, accent: Color32) {
+// A critically damped response keeps velocity when a new reading interrupts a sweep.
+pub(super) fn follow(ctx: &Context, id: Id, target: f32, reduced: bool) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let (x, v, last) = ctx
+        .data_mut(|d| d.get_temp::<(f32, f32, f64)>(id))
+        .unwrap_or((target, 0., now));
+    let dt = (now - last).clamp(0., 0.04) as f32;
+    let decay = (-18. * dt).exp();
+    let error = x - target;
+    let slope = v + 18. * error;
+    let mut next = target + (error + slope * dt) * decay;
+    let mut velocity = (v - 18. * slope * dt) * decay;
+    if reduced || ((next - target).abs() < 0.0006 && velocity.abs() < 0.01) {
+        next = target;
+        velocity = 0.;
+    } else {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (next, velocity, now)));
+    next
+}
+fn dial(
+    p: &Painter,
+    c: Pos2,
+    r: f32,
+    usage: Option<f32>,
+    name: &str,
+    temp: &str,
+    accent: Color32,
+    heat: f32,
+) {
     let k = r / 180.;
     p.circle_stroke(c, r * 1.10, Stroke::new(1_f32, LINE));
     p.circle_filled(c, r, Color32::from_rgb(9, 10, 12));
@@ -39,30 +69,46 @@ fn dial(p: &Painter, c: Pos2, r: f32, usage: Option<f32>, name: &str, temp: &str
     let f = usage.unwrap_or(0.).clamp(0., 100.) / 100.;
     if f > 0. {
         let mut mesh = Mesh::default();
-        let steps = (180. * f).ceil() as u32;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let v = Vec2::angled(FRAC_PI_2 + TAU * t * f);
-            let light = (t * 2.6).cos().abs();
-            for (radius, gray) in [(0.59, 205.), (0.61, 143.), (0.851, 185.), (0.874, 226.)] {
-                mesh.colored_vertex(
-                    c + v * (radius * r),
-                    Color32::from_gray((gray + 24. * light) as u8),
-                );
-            }
-            if i > 0 {
-                for j in 0..3 {
-                    let n = i * 4 + j;
-                    mesh.add_triangle(n - 4, n - 3, n);
-                    mesh.add_triangle(n, n - 3, n + 1);
+        // Fade the mesh over one physical pixel at both radii and the trailing edge.
+        let aa = 1.2 / p.ctx().pixels_per_point();
+        let sweep = TAU * f;
+        let steps = (sweep * (r / aa).sqrt() * 0.95).ceil().max(1.) as u32;
+        for i in 0..=steps + 1 {
+            let t = i.saturating_sub(1) as f32 / steps as f32;
+            let angle = if i == 0 { -aa / (0.73 * r) } else { sweep * t };
+            let v = Vec2::angled(FRAC_PI_2 + angle);
+            for (j, (radius, shade)) in [
+                (0.59 * r - aa, 0.),
+                (0.59 * r, 208.),
+                (0.63 * r, 148.),
+                (0.84 * r, 183.),
+                (0.874 * r, 226.),
+                (0.874 * r + aa, 0.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let gray = shade + 19. * t;
+                let red = [159. + 96. * t, 13. + 54. * t, 37. + 37. * t];
+                let channel = |n: usize| lerp(gray..=red[n], heat) as u8;
+                let color = if shade == 0. || i == 0 {
+                    Color32::TRANSPARENT
+                } else {
+                    Color32::from_rgb(channel(0), channel(1), channel(2))
+                };
+                mesh.colored_vertex(c + v * radius, color);
+                if i > 0 && j > 0 {
+                    let n = i * 6 + j as u32;
+                    mesh.add_triangle(n - 7, n - 6, n - 1);
+                    mesh.add_triangle(n - 1, n - 6, n);
                 }
             }
         }
         p.add(mesh);
         let v = Vec2::angled(FRAC_PI_2 + TAU * f);
         p.line_segment(
-            [c + v * r * 0.58, c + v * r * 0.91],
-            Stroke::new(4. * k, FG),
+            [c + v * (r * 0.59 + 1.5 * k), c + v * (r * 0.874 - 1.5 * k)],
+            Stroke::new(3. * k, FG),
         );
     }
     let pct = usage.map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
@@ -157,12 +203,23 @@ impl Desk {
         let ctx = ui.ctx();
         let p = ui.painter().with_clip_rect(rect);
         let known = preview || s.mode.is_some();
+        let mask = if preview {
+            15
+        } else {
+            tuning::supported_modes()
+        };
+        let supported = |i: usize| mask & (1u8 << i) != 0;
         let mut hover = None;
         for i in 0..4 {
             let row = Rect::from_min_max(
                 at(120. + 280. * i as f32, 548.),
                 at(400. + 280. * i as f32, 614.),
             );
+            if !supported(i) {
+                ui.interact(row, Id::new(("mode", i)), Sense::hover())
+                    .on_hover_text("This mode is unavailable on the detected firmware.");
+                continue;
+            }
             let resp = ui
                 .interact(row, Id::new(("mode", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -230,13 +287,8 @@ impl Desk {
         );
         let mid = at(680., 301.) + jitter;
         let ram = s.memory.filter(|(_, total)| *total > 0.);
-        let animate = |id: Id, v: f32| {
-            if self.settings.reduced {
-                v
-            } else {
-                ctx.animate_value_with_time(id, v, 0.43)
-            }
-        };
+        let animate = |id: Id, v: f32| follow(ctx, id, v, self.settings.reduced).clamp(0., 1.);
+        let heat = animate(Id::new("gauge heat"), if m >= 2 { 1. } else { 0. });
         let pct = ram.map(|(u, total)| animate(Id::new("ram usage"), (u / total).clamp(0., 1.)));
         let bar = Rect::from_center_size(mid, vec2(226., 28.) * k);
         let speeds = if preview {
@@ -265,7 +317,7 @@ impl Desk {
             }
             trace(&p, &[pt(b + 24. * side * k, 0.), pt(a, 0.)], LINE);
             p.circle_filled(pt(b + 24. * side * k, 0.), 3. * k, Color32::from_gray(103));
-            let v = s.metrics[i][0].map(|v| animate(Id::new(("usage", i)), v));
+            let v = s.metrics[i][0].map(|v| animate(Id::new(("usage", i)), v / 100.) * 100.);
             if !preview {
                 if let Some(hw) = sensors::win::IDENTITY.get() {
                     ui.interact(
@@ -284,6 +336,7 @@ impl Desk {
                 ["CPU", "GPU"][i],
                 &temp(s.metrics[i][1]),
                 accent,
+                heat,
             );
             fan(&p, at([442., 780.][i], 357.), k, speeds[i]);
             let watts = s.metrics[i][2].map_or_else(|| "— W".into(), |v| format!("{v:.1} W"));
@@ -332,6 +385,14 @@ impl Desk {
             DIM,
         );
 
+        let gpu_row = Rect::from_center_size(
+            at(680., 466.),
+            vec2(
+                (rect.width() * 0.43).max(340.).min(rect.width() * 0.63),
+                (42. * k).clamp(27., 48.),
+            ),
+        );
+        graphics::home_modes(ui, gpu_row, accent, s.online == Some(true), preview);
         for y in [548., 614.] {
             trace(&p, &[at(120., y), at(1240., y)], LINE);
         }
@@ -343,11 +404,16 @@ impl Desk {
             if i > 0 {
                 trace(&p, &[at(x - 140., 564.), at(x - 140., 598.)], LINE);
             }
-            if hover == Some(i) {
+            let hover_t = ctx.animate_bool_with_time(
+                Id::new(("mode hover", i)),
+                hover == Some(i),
+                ui.style().animation_time,
+            );
+            if hover_t > 0. {
                 p.rect_filled(
                     Rect::from_min_max(at(x - 140., 548.), at(x + 140., 614.)),
                     0.,
-                    Color32::from_white_alpha(10),
+                    Color32::from_white_alpha((15. * hover_t) as u8),
                 );
             }
             p.text(
@@ -355,7 +421,9 @@ impl Desk {
                 Align2::CENTER_CENTER,
                 name,
                 FontId::proportional((22. * k).max(12.)),
-                if (m == i && known) || hover == Some(i) {
+                if !supported(i) {
+                    DIM.gamma_multiply(0.46)
+                } else if (m == i && known) || hover == Some(i) {
                     FG
                 } else {
                     DIM
@@ -395,22 +463,23 @@ impl Desk {
             small.clone(),
             DIM,
         );
-        let watts = s.input.map_or_else(
-            || {
-                if s.online == Some(false) {
-                    "On battery".into()
-                } else {
-                    "— W".into()
-                }
-            },
-            |v| format!("{v:.1} W"),
-        );
-        p.text(
+        let watts = s
+            .system
+            .map_or_else(|| "Unavailable".into(), |v| format!("{v:.1} W"));
+        let power_rect = p.text(
             at(1240., 817.),
             Align2::RIGHT_CENTER,
-            format!("Charger input   {watts}"),
+            format!("System power   {watts}"),
             small,
             DIM,
         );
+        if ui
+            .interact(power_rect.expand(5.), Id::new("open power"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("View power history and component readings")
+            .clicked()
+        {
+            self.nav.current = navigation::Page::Power;
+        }
     }
 }

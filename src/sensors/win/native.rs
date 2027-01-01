@@ -113,27 +113,6 @@ impl Bridge {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct Meter {
-    #[serde(rename = "MeterType")]
-    kind: Option<u32>,
-    #[serde(rename = "SupportCapabilities")]
-    capabilities: Option<u32>,
-}
-pub(super) fn input_meter(com: wmi::COMLibrary) -> Option<PackagePower> {
-    let conn = wmi::WMIConnection::with_namespace_path(r"ROOT\CIMV2\Power", com.into()).ok()?;
-    let meters = conn
-        .raw_query::<Meter>("SELECT MeterType, SupportCapabilities FROM Win32_PowerMeter")
-        .ok()?;
-    let [meter] = meters.as_slice() else {
-        return None;
-    };
-    if meter.kind != Some(0) || meter.capabilities? & 1 == 0 {
-        return None;
-    }
-    PackagePower::open(windows_sys::w!(r"\Power Meter(_Total)\Power"))
-}
-
 pub(super) struct PackagePower {
     query: isize,
     counter: isize,

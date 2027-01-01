@@ -26,6 +26,9 @@ const NAME: *const u16 = w!("LoqVerseHelper");
 static MAIN: OnceLock<std::thread::Thread> = OnceLock::new();
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub fn stopping() -> bool {
+    STOP.load(std::sync::atomic::Ordering::Acquire)
+}
 pub fn run() {
     let table = [
         SERVICE_TABLE_ENTRYW {
@@ -88,6 +91,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     while !STOP.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::park();
     }
+    crate::undervolt::cancel();
     report(SERVICE_STOPPED, 0, 0);
 }
 unsafe fn create_pipe() -> Option<File> {
@@ -162,106 +166,239 @@ struct Data {
 struct Igpu {
     mode: i32,
 }
-struct Modes(WMIConnection, String, bool);
+#[derive(serde::Deserialize)]
+#[serde(rename = "LENOVO_OTHER_METHOD")]
+struct Thermal {
+    #[serde(rename = "__PATH")]
+    path: String,
+}
+#[derive(serde::Deserialize)]
+struct ThermalSupport {
+    mode: u32,
+}
+
+use crate::tune_wire::GpuResult;
+#[derive(Clone, Copy, PartialEq)]
+enum PolicySource {
+    GameZone,
+    Capability,
+    None,
+}
+
+fn gpu_outcome(switched: bool, policy_ok: bool, confirmed: bool) -> GpuResult {
+    match (switched, policy_ok, confirmed) {
+        (true, false, _) => GpuResult::FinishAfterRestart,
+        (true, true, true) => GpuResult::Restart,
+        (true, true, false) => GpuResult::VerifyAfterRestart,
+        (false, false, _) => GpuResult::Rejected,
+        (false, true, true) => GpuResult::Applied,
+        (false, true, false) => GpuResult::NotConfirmed,
+    }
+}
+
+struct Modes {
+    wmi: WMIConnection,
+    path: String,
+    mask: u8,
+    source: &'static str,
+    energy: Option<crate::energy::Energy>,
+}
+fn mode_mask(bits: Option<u32>, custom: bool) -> u8 {
+    match bits.filter(|v| v & 7 != 0 && *v != u32::MAX) {
+        Some(v) => (v & 7) as u8 | (((v >> 16) & 1) as u8) << 3,
+        None => {
+            if custom {
+                15
+            } else {
+                7
+            }
+        }
+    }
+}
 impl Modes {
     fn new(com: COMLibrary) -> Option<Self> {
         let model = lenovo::loq_model(&WMIConnection::new(com.into()).ok()?)?;
         let wmi = WMIConnection::with_namespace_path(r"ROOT\WMI", com.into()).ok()?;
-        let zone = wmi
+        let bits = wmi
+            .raw_query::<Thermal>("SELECT * FROM LENOVO_OTHER_METHOD")
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter().find_map(|row| {
+                    wmi.exec_instance_method::<Thermal, _, ThermalSupport>(
+                        "GetSupportThermalMode",
+                        &row.path,
+                        (),
+                    )
+                    .ok()
+                    .map(|s| s.mode)
+                })
+            });
+        let custom = wmi
+            .raw_query::<std::collections::HashMap<String, wmi::Variant>>(format!(
+                "SELECT IDs FROM LENOVO_CAPABILITY_DATA_01 WHERE IDs={}",
+                crate::tune_wire::IDS[0]
+            ))
+            .is_ok_and(|r| !r.is_empty());
+        let mut modes = Self {
+            wmi,
+            path: String::new(),
+            mask: 0,
+            source: "Unavailable",
+            energy: None,
+        };
+        for zone in modes
+            .wmi
             .raw_query::<Zone>("SELECT * FROM LENOVO_GAMEZONE_DATA")
-            .ok()?
-            .into_iter()
-            .next()?;
-        let support = wmi
-            .exec_instance_method::<Zone, _, Data>("IsSupportSmartFan", &zone.path, ())
-            .ok();
-        if support.is_some_and(|s| s.value <= 0) && model != "15IRX9" {
-            return None;
+            .unwrap_or_default()
+        {
+            modes.path = zone.path;
+            for method in ["GetSmartFanMode", "GetThermalMode"] {
+                modes.source = method;
+                if let Some(current) = modes.read() {
+                    modes.mask = mode_mask(bits, custom || current == 255);
+                    return Some(modes);
+                }
+            }
         }
-        let custom = model == "15IRX9"
-            || wmi
-                .raw_query::<std::collections::HashMap<String, wmi::Variant>>(format!(
-                    "SELECT IDs FROM LENOVO_CAPABILITY_DATA_01 WHERE IDs={}",
-                    crate::tune_wire::IDS[0]
-                ))
-                .is_ok_and(|r| !r.is_empty());
-        let modes = Self(wmi, zone.path, custom);
-        modes.read()?;
+        modes.source = "Unavailable";
+        if model.contains("ESSENTIAL") || model.ends_with('E') {
+            if let Some(driver) = crate::energy::Energy::smart_power() {
+                modes.source = "EnergyDrv ITS";
+                modes.energy = Some(driver);
+                modes.mask = 7;
+            }
+        }
         Some(modes)
     }
     fn read(&self) -> Option<u8> {
+        if let Some(driver) = &self.energy {
+            return driver.mode();
+        }
+        if self.source == "Unavailable" {
+            return None;
+        }
         let raw = self
-            .0
-            .exec_instance_method::<Zone, _, Data>("GetSmartFanMode", &self.1, ())
+            .wmi
+            .exec_instance_method::<Zone, _, Data>(self.source, &self.path, ())
             .ok()?
             .value;
         u8::try_from(raw).ok().filter(|v| MODES.contains(v))
     }
+    fn gpu_state(
+        &self,
+        control: Option<&crate::firmware::Controls>,
+    ) -> ([Option<i32>; 2], PolicySource) {
+        let get = |name: &str| {
+            if self.path.is_empty() {
+                return None;
+            }
+            self.wmi
+                .exec_instance_method::<Zone, _, Data>(name, &self.path, ())
+                .ok()
+                .map(|r| r.value)
+        };
+        let unavailable = ([None; 2], PolicySource::None);
+        let mut mux = None;
+        if get("IsSupportGSync").is_some_and(|n| n > 0) {
+            mux = get("GetGSyncStatus").filter(|v| matches!(v, 0 | 1));
+            if mux.is_none() {
+                return unavailable;
+            }
+        }
+        // Prefer Lenovo GameZone, as in Toolkit's standard hybrid mode path.
+        if get("IsSupportIGPUMode").is_some_and(|n| n > 0) {
+            if let Some(policy) = get("GetIGPUModeStatus").filter(|v| (0..=2).contains(v)) {
+                return ([mux, Some(policy)], PolicySource::GameZone);
+            }
+            return unavailable;
+        }
+        if let Some(policy) = control.and_then(|c| c.policy()) {
+            ([mux, Some(policy)], PolicySource::Capability)
+        } else {
+            ([mux, None], PolicySource::None)
+        }
+    }
     fn graphics(
         &self,
         control: Option<&crate::firmware::Controls>,
-        p: &crate::tune_wire::Platform,
         target: i32,
         old: i32,
-    ) -> bool {
-        if p.graphics() != Some(old)
-            || !matches!(target, 0..=3)
-            || target == old
-            || lenovo::online() != Some(true)
+    ) -> GpuResult {
+        use GpuResult::*;
+        let (pair, source) = self.gpu_state(control);
+        let mut p = crate::tune_wire::Platform::default();
+        p.controls[9..=10].copy_from_slice(&pair);
+        if !p.supports_graphics(target) {
+            return Unavailable;
+        }
+        if p.graphics() != Some(old) || target == old {
+            return Stale;
+        }
+        if lenovo::online() != Some(true) {
+            return Power;
+        }
+        let switch = old == 3 || target == 3;
+        let mux = i32::from(target == 3);
+        let policy = if target == 3 { 0 } else { target };
+        // A MUX request can be held until the next boot. Never reverse it based on stale telemetry.
+        if switch
+            && self
+                .wmi
+                .exec_instance_method::<Zone, _, ()>(
+                    "SetGSyncStatus",
+                    &self.path,
+                    Data { value: mux },
+                )
+                .is_err()
         {
-            return false;
+            return Rejected;
         }
-        let mux = |value| {
-            self.0
-                .exec_instance_method::<Zone, _, ()>("SetGSyncStatus", &self.1, Data { value })
-                .is_ok()
-                && self
-                    .0
-                    .exec_instance_method::<Zone, _, Data>("GetGSyncStatus", &self.1, ())
-                    .is_ok_and(|d| d.value == value)
-        };
-        let policy = |mode| {
-            if let Some(c) = control.filter(|c| c.policy().is_some()) {
-                return c.set_policy(mode);
+        let change_policy = pair[1].is_some_and(|v| v != policy);
+        if change_policy {
+            let sent = lenovo::online() == Some(true)
+                && match source {
+                    PolicySource::GameZone => self
+                        .wmi
+                        .exec_instance_method::<Zone, _, ()>(
+                            "SetIGPUModeStatus",
+                            &self.path,
+                            Igpu { mode: policy },
+                        )
+                        .is_ok(),
+                    PolicySource::Capability => control.is_some_and(|c| c.set_policy(policy)),
+                    PolicySource::None => false,
+                };
+            if !sent {
+                return gpu_outcome(switch, false, false);
             }
-            self.0
-                .exec_instance_method::<Zone, _, ()>("SetIGPUModeStatus", &self.1, Igpu { mode })
-                .is_ok()
-                && self
-                    .0
-                    .exec_instance_method::<Zone, _, Data>("GetIGPUModeStatus", &self.1, ())
-                    .is_ok_and(|d| d.value == mode)
-        };
-        let previous = p.controls[10].unwrap_or(0);
-        if matches!(target, 1 | 2) && p.controls[10].is_none() {
-            return false;
         }
-        if target == 3 {
-            if previous != 0 && !policy(0) {
-                return false;
+        for delay in [50, 120, 240, 480] {
+            std::thread::sleep(Duration::from_millis(delay));
+            let (observed, provider) = self.gpu_state(control);
+            if change_policy
+                && source == PolicySource::Capability
+                && control.is_some_and(|c| c.policy_rejected())
+            {
+                if delay == 480 {
+                    return gpu_outcome(switch, false, false);
+                }
+                continue;
             }
-            if mux(1) {
-                return true;
+            if provider == source && observed == [pair[0].map(|_| mux), pair[1].map(|_| policy)] {
+                return gpu_outcome(switch, true, true);
             }
-            if previous != 0 {
-                policy(previous);
-            }
-            return false;
         }
-        if old == 3 && !mux(0) {
-            return false;
-        }
-        if previous == target || policy(target) {
-            return true;
-        }
-        if old == 3 {
-            mux(1);
-        }
-        false
+        gpu_outcome(switch, true, false)
     }
     fn switch(&self, requested: u8) -> bool {
-        if (requested == 255 && !self.2) || !allowed(requested, lenovo::online()) {
+        let Some(index) = MODES.iter().position(|v| *v == requested) else {
             return false;
+        };
+        if self.mask & (1 << index) == 0 || !allowed(requested, lenovo::online()) {
+            return false;
+        }
+        if let Some(driver) = &self.energy {
+            return driver.switch_mode(requested);
         }
         let Some(current) = self.read() else {
             return false;
@@ -269,10 +406,10 @@ impl Modes {
         if current == requested {
             return true;
         }
-        self.0
+        self.wmi
             .exec_instance_method::<Zone, _, ()>(
                 "SetSmartFanMode",
-                &self.1,
+                &self.path,
                 Data {
                     value: requested.into(),
                 },
@@ -282,6 +419,37 @@ impl Modes {
 }
 fn allowed(mode: u8, ac: Option<bool>) -> bool {
     matches!(mode, 1 | 2) || (matches!(mode, 3 | 255) && ac == Some(true))
+}
+// The MSI starts the service on installation. Keep only a summary in memory.
+fn startup_check(com: COMLibrary) -> Option<String> {
+    let model = lenovo::loq_model(&WMIConnection::new(com.into()).ok()?)?;
+    let modes = Modes::new(com);
+    let conn = WMIConnection::with_namespace_path(r"ROOT\WMI", com.into()).ok()?;
+    let state =
+        crate::firmware::Controls::new(&conn, modes.as_ref().is_some_and(|m| m.mask & 8 != 0))
+            .map(|c| c.snapshot(false))
+            .unwrap_or_default();
+    let count = state.limits.iter().flatten().count();
+    let services = (0..3)
+        .filter(|i| crate::overlay::command(i * 3)[0] == 1)
+        .count();
+    let cpu = match crate::conflicts::scan() {
+        Some(t) if !t.voltage_locked() => match crate::undervolt::request(255, 0, 0).offsets {
+            [Some(_), Some(_)] => "core and cache",
+            [Some(_), None] => "core",
+            [None, Some(_)] => "cache",
+            _ => "unavailable",
+        },
+        _ => "deferred",
+    };
+    let gpu = match state.platform.gpu_max {
+        [Some(c), Some(m)] => format!("+{c} / +{m} MHz"),
+        _ => "unavailable".into(),
+    };
+    let driver = crate::clocks::startup_limits()
+        .map(|v| v.map_or("—".into(), |l| format!("+{}", l.ceiling)));
+    let source = modes.as_ref().map_or("Unavailable", |m| m.source);
+    Some(format!("{model}   ·   Modes: {source}   ·   {count} Custom controls   ·   {services} Lenovo services running\nGPU limits (core / memory)   ·   Lenovo {gpu}   ·   NVIDIA {} / {} MHz\nVoltage domains: {cpu}",driver[0],driver[1]))
 }
 fn serve(mut pipe: File) {
     use std::os::windows::io::AsRawHandle;
@@ -311,6 +479,7 @@ fn serve(mut pipe: File) {
             KEY.store(code, std::sync::atomic::Ordering::Relaxed);
         }
     });
+    let startup = com.and_then(startup_check).unwrap_or_default();
     let mut last_write = None::<Instant>;
     loop {
         unsafe {
@@ -325,6 +494,7 @@ fn serve(mut pipe: File) {
             let cpu = com.and_then(Lenovo::new);
             let modes = com.and_then(Modes::new);
             let controls = std::cell::OnceCell::new();
+            let gpu_cache = std::cell::Cell::new(None::<(Instant, [Option<i32>; 2])>);
             let identified = com
                 .and_then(|c| WMIConnection::new(c.into()).ok())
                 .and_then(|conn| lenovo::loq_model(&conn))
@@ -332,6 +502,7 @@ fn serve(mut pipe: File) {
             let energy = std::cell::OnceCell::new();
             let platform_wmi = std::cell::OnceCell::new();
             let meters = com.map(crate::input::Sources::new).unwrap_or_default();
+            let mut platform_meter = None;
             let mut unlock = false;
             let mut req = [0u8];
             while pipe.read_exact(&mut req).is_ok() {
@@ -346,11 +517,20 @@ fn serve(mut pipe: File) {
                     let state = if identified {
                         let ready =
                             last_write.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
-                        if bytes[0] == 255 || ready {
+                        if STOP.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        } else if matches!(bytes[0], crate::uv_wire::CHECK | crate::uv_wire::CANCEL)
+                        {
+                            crate::undervolt::trial_status(bytes[0])
+                        } else if bytes[0] != 255
+                            && crate::conflicts::scan().is_none_or(|t| t.voltage_locked())
+                        {
+                            crate::uv_wire::State {message:"Voltage write blocked. Close ThrottleStop, Intel XTU or MSI Afterburner and refresh. A process scan must succeed.".into(), ..Default::default()}
+                        } else if bytes[0] == 255 || ready {
                             if bytes[0] != 255 {
                                 last_write = Some(Instant::now());
                             }
-                            crate::undervolt::request(bytes[0], value, baseline)
+                            crate::undervolt::dispatch(bytes[0], value, baseline)
                         } else {
                             crate::uv_wire::State {
                                 message: "Wait briefly before another voltage change.".into(),
@@ -376,7 +556,16 @@ fn serve(mut pipe: File) {
                     continue;
                 }
                 if cmd == 246 {
-                    let [ac, platform] = meters.sample();
+                    let [ac, mut platform] = meters.sample();
+                    if platform == 0. && identified {
+                        // Keep one read-only PSYS sampler per dashboard connection.
+                        // No timer or polling thread runs while the dashboard is hidden.
+                        platform = platform_meter
+                            .get_or_insert_with(crate::undervolt::PlatformEnergy::open)
+                            .as_mut()
+                            .and_then(crate::undervolt::PlatformEnergy::watts)
+                            .unwrap_or_default();
+                    }
                     if pipe
                         .write_all(&ac.to_le_bytes())
                         .and_then(|_| pipe.write_all(&platform.to_le_bytes()))
@@ -448,46 +637,87 @@ fn serve(mut pipe: File) {
                                 .as_ref()?;
                             crate::firmware::Controls::new(
                                 conn,
-                                modes.as_ref().is_some_and(|m| m.2),
+                                modes.as_ref().is_some_and(|m| m.mask & 8 != 0),
                             )
                         })
                         .as_ref();
+                    let graphics = || modes.as_ref().map_or([None; 2], |m| m.gpu_state(control).0);
                     let snapshot = || {
+                        // Home needs fan speeds and occasional mode reads, not a full hardware scan.
                         if index == crate::tune_wire::FANS_ONLY {
-                            return control.map(|c| c.fans()).unwrap_or_default();
+                            let mut s = control.map(|c| c.fans()).unwrap_or_default();
+                            let pair = match gpu_cache.get() {
+                                Some((when, v)) if when.elapsed() < Duration::from_secs(5) => v,
+                                _ => {
+                                    let v = graphics();
+                                    gpu_cache.set(Some((Instant::now(), v)));
+                                    v
+                                }
+                            };
+                            s.platform.controls[9..=10].copy_from_slice(&pair);
+                            return s;
                         }
                         let driver = energy
                             .get_or_init(|| identified.then(crate::energy::Energy::open).flatten())
                             .as_ref();
                         let mut s = control.map(|c| c.snapshot(writable())).unwrap_or_default();
+                        s.platform.startup.clone_from(&startup);
                         if let Some(c) = control {
+                            if matches!(
+                                index,
+                                crate::tune_wire::CURVE_READ | crate::tune_wire::CURVE_WRITE
+                            ) {
+                                s.curve = c.curve();
+                            }
                             c.extras(&mut s.platform);
                         }
                         if let Some(d) = driver {
                             d.snapshot(&mut s.platform);
                         }
-                        if let Some(m) = &modes {
-                            let get = |name: &str| {
-                                m.0.exec_instance_method::<Zone, _, Data>(name, &m.1, ())
-                                    .ok()
-                                    .map(|r| r.value)
-                            };
-                            s.platform.controls[10] = control.and_then(|c| c.policy());
-                            if s.platform.controls[10].is_none()
-                                && get("IsSupportIGPUMode") == Some(1)
-                            {
-                                s.platform.controls[10] =
-                                    get("GetIGPUModeStatus").filter(|n| (0..=2).contains(n));
-                            }
-                            if get("IsSupportGSync") == Some(1) {
-                                s.platform.controls[9] =
-                                    get("GetGSyncStatus").filter(|x| matches!(x, 0 | 1));
-                            }
-                        }
+                        // Always fetch fresh values before and after a user request.
+                        let pair = graphics();
+                        gpu_cache.set(Some((Instant::now(), pair)));
+                        s.platform.controls[9..=10].copy_from_slice(&pair);
                         s
                     };
                     state = snapshot();
-                    if index != 255 && index != crate::tune_wire::FANS_ONLY {
+                    if index == crate::tune_wire::GPU_MODE {
+                        let outcome = if last_write
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+                        {
+                            GpuResult::Busy
+                        } else {
+                            last_write = Some(Instant::now());
+                            modes.as_ref().map_or(GpuResult::Unavailable, |m| {
+                                m.graphics(control, value, baseline)
+                            })
+                        };
+                        state = snapshot();
+                        state.platform.gpu_result = Some(outcome);
+                        state.result =
+                            Some(matches!(outcome, GpuResult::Applied | GpuResult::Restart));
+                    } else if index == crate::tune_wire::CURVE_WRITE {
+                        let mut outcome = 0;
+                        if state.writable
+                            && last_write.is_none_or(|t| t.elapsed() >= Duration::from_millis(450))
+                        {
+                            if let Some(c) = control {
+                                outcome = c.apply_curve(value, baseline, writable);
+                                last_write = Some(Instant::now());
+                            }
+                        }
+                        state = snapshot();
+                        state.curve_status = outcome;
+                        state.result = Some(
+                            outcome == 1
+                                && state.writable
+                                && state.curve.and_then(|v| crate::tune_wire::pack(v.levels))
+                                    == Some(value),
+                        );
+                    } else if index != 255
+                        && index != crate::tune_wire::FANS_ONLY
+                        && index != crate::tune_wire::CURVE_READ
+                    {
                         let driver = energy.get().and_then(Option::as_ref);
                         let ready =
                             last_write.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
@@ -498,11 +728,19 @@ fn serve(mut pipe: File) {
                                     if identified
                                         && (value == 0 || lenovo::online() == Some(true)) =>
                                 {
-                                    crate::clocks::apply(slot.unwrap() - 12, baseline, value)
+                                    let i = slot.unwrap() - 12;
+                                    let fresh = platform_wmi
+                                        .get()
+                                        .and_then(Option::as_ref)
+                                        .and_then(|conn| crate::firmware::gpu_bounds(conn)[i]);
+                                    (value == 0 || fresh == state.platform.gpu_max[i])
+                                        && crate::clocks::apply(
+                                            i,
+                                            baseline,
+                                            value,
+                                            state.platform.gpu_max[i],
+                                        )
                                 }
-                                Some(14) => modes.as_ref().is_some_and(|m| {
-                                    m.graphics(control, &state.platform, value, baseline)
-                                }),
                                 Some(i)
                                     if state.platform.controls.get(i) == Some(&Some(baseline)) =>
                                 {
@@ -528,13 +766,23 @@ fn serve(mut pipe: File) {
                         last_write = Some(Instant::now());
                         state = snapshot();
                         state.result = Some(
-                            ok && slot.is_none_or(|i| match i {
-                                12 | 13 => true,
-                                14 => state.platform.graphics() == Some(value),
-                                _ => state.platform.controls.get(i) == Some(&Some(value)),
-                            }),
+                            ok && slot.map_or_else(
+                                || {
+                                    state.writable
+                                        && state
+                                            .limits
+                                            .get(index as usize)
+                                            .and_then(|l| *l)
+                                            .is_some_and(|l| l.current == value)
+                                },
+                                |i| match i {
+                                    12 | 13 => true,
+                                    _ => state.platform.controls.get(i) == Some(&Some(value)),
+                                },
+                            ),
                         );
                     }
+                    state.platform.modes = Some(modes.as_ref().map_or(0, |m| m.mask));
                     let Ok(bytes) = serde_json::to_vec(&state) else {
                         break;
                     };
@@ -580,6 +828,7 @@ fn serve(mut pipe: File) {
                     break;
                 }
             }
+            crate::undervolt::cancel();
             if unlock {
                 if let Some(Some(d)) = energy.get() {
                     d.set_lock(true);
@@ -598,4 +847,21 @@ fn only_supported_ac_modes() {
         assert_eq!(allowed(m, Some(false)), matches!(m, 1 | 2));
         assert_eq!(allowed(m, None), matches!(m, 1 | 2));
     }
+}
+#[test]
+fn thermal_mask_uses_advertised_presets() {
+    assert_eq!(mode_mask(Some(7), true), 7);
+    assert_eq!(mode_mask(Some(0x10007), false), 15);
+    assert_eq!(mode_mask(Some(3), true), 3);
+    assert_eq!(mode_mask(None, false), 7);
+}
+#[test]
+fn gpu_switch_does_not_confuse_delayed_mux_with_failed_policy() {
+    use GpuResult::*;
+    assert_eq!(gpu_outcome(true, true, false), VerifyAfterRestart);
+    assert_eq!(gpu_outcome(true, false, false), FinishAfterRestart);
+    assert_eq!(gpu_outcome(true, true, true), Restart);
+    assert_eq!(gpu_outcome(false, true, true), Applied);
+    assert_eq!(gpu_outcome(false, false, false), Rejected);
+    assert_eq!(gpu_outcome(false, true, false), NotConfirmed);
 }

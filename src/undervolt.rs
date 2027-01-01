@@ -71,8 +71,11 @@ impl Pawn {
         }
     }
     fn read(&self) -> Result<u64, &'static str> {
+        self.read_register(0x150)
+    }
+    fn read_register(&self, register: u64) -> Result<u64, &'static str> {
         let (mut out, mut n) = (0, 0);
-        let input = [0x150u64];
+        let input = [register];
         let code = unsafe {
             (self.execute)(
                 self.handle,
@@ -85,7 +88,7 @@ impl Pawn {
             )
         };
         if code < 0 || n != 1 {
-            Err("CPU mailbox access blocked or unsupported")
+            Err("CPU register access blocked or unsupported")
         } else {
             Ok(out)
         }
@@ -187,6 +190,71 @@ fn compatible() -> bool {
         false
     }
 }
+// Read-only Intel RAPL platform energy. This path never opens the voltage mailbox.
+pub(crate) struct PlatformEnergy {
+    driver: Pawn,
+    energy_bits: u32,
+    last: Option<(u32, Instant)>,
+}
+impl PlatformEnergy {
+    pub fn open() -> Option<Self> {
+        if !compatible() {
+            return None;
+        }
+        let driver = Pawn::open().ok()?;
+        let energy_bits = ((driver.read_register(0x606).ok()? >> 8) & 31) as u32;
+        if !(10..=20).contains(&energy_bits) {
+            return None;
+        }
+        Some(Self {
+            driver,
+            energy_bits,
+            last: None,
+        })
+    }
+    pub fn watts(&mut self) -> Option<f32> {
+        let previous = self.last.take();
+        let ticks = self.driver.read_register(0x64d).ok()? as u32;
+        if ticks == 0 || ticks == u32::MAX {
+            return None;
+        }
+        let now = Instant::now();
+        self.last = Some((ticks, now));
+        let (old, at) = previous?;
+        platform_watts(old, ticks, self.energy_bits, now.duration_since(at))
+    }
+}
+fn platform_watts(old: u32, new: u32, bits: u32, dt: Duration) -> Option<f32> {
+    let seconds = dt.as_secs_f64();
+    if !(0.1..=10.).contains(&seconds) {
+        return None;
+    }
+    let w = (new.wrapping_sub(old) as f64 / (1u32 << bits) as f64 / seconds) as f32;
+    (0.5..=500.).contains(&w).then_some(w)
+}
+#[test]
+fn platform_meter_wrap_and_pause() {
+    let second = Duration::from_secs(1);
+    assert_eq!(platform_watts(u32::MAX - 8191, 8192, 14, second), Some(1.));
+    assert_eq!(platform_watts(1, 1, 14, second), None);
+    assert_eq!(platform_watts(10000, 1, 14, second), None);
+    assert_eq!(platform_watts(1, 2000000, 14, second * 18), None);
+}
+#[test]
+#[ignore = "reads platform energy on Intel hardware with PawnIO installed"]
+fn local_platform_energy() {
+    let mut meter = PlatformEnergy::open().expect("Intel platform energy unavailable");
+    assert_eq!(meter.watts(), None);
+    let mut active = false;
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(w) = meter.watts() {
+            println!("Platform power {w:.1} W");
+            active = true;
+        }
+    }
+    assert!(active, "No change in platform energy");
+}
 struct Affinity(usize);
 impl Drop for Affinity {
     fn drop(&mut self) {
@@ -196,6 +264,9 @@ impl Drop for Affinity {
     }
 }
 pub fn request(domain: u8, mv: i32, baseline: i32) -> State {
+    change(domain, mv, baseline, false)
+}
+fn change(domain: u8, mv: i32, baseline: i32, restoring: bool) -> State {
     if domain != 255 && (!DOMAINS.contains(&domain) || uv_wire::units(mv).is_none()) {
         return State {
             message: "Invalid voltage request".into(),
@@ -260,11 +331,22 @@ pub fn request(domain: u8, mv: i32, baseline: i32) -> State {
         state.message = "Offset changed elsewhere. Refresh before applying.".into();
         return state;
     }
-    if target != 0 && crate::lenovo::online() != Some(true) {
+    if target != 0 && !(restoring && target > baseline) && crate::lenovo::online() != Some(true) {
         state.message = "Connect AC power before applying an undervolt.".into();
         return state;
     }
     let desired = uv_wire::replace(previous, target);
+    if restoring {
+        // Never reapply a potentially unstable trial if rollback readback fails.
+        state.offsets[index] = if pawn.command(0x11, domain, desired).is_ok()
+            && pawn.voltage(domain).ok() == Some(desired)
+        {
+            Some(target)
+        } else {
+            None
+        };
+        return state;
+    }
     match uv_wire::commit(previous, desired, |code, data| {
         pawn.command(code, domain, data).ok()
     }) {
@@ -296,4 +378,154 @@ fn local_voltage_support() {
         "Voltage offsets (1/1024 V units): {:?}; {}",
         result.offsets, result.message
     );
+}
+
+use std::sync::Mutex;
+
+struct Trial {
+    domain: u8,
+    original_mv: i32,
+    target: i32,
+    start: Instant,
+}
+#[derive(Default)]
+struct Monitor {
+    active: Option<Trial>,
+    last: State,
+}
+static MONITOR: std::sync::LazyLock<Mutex<Monitor>> = std::sync::LazyLock::new(Default::default);
+
+fn restore(m: &mut Monitor, reason: &str) {
+    let Some(t) = m.active.take() else { return };
+    // A different offset means ownership changed. The mailbox baseline check must still pass.
+    let mut result = change(t.domain, t.original_mv, t.target, true);
+    let i = usize::from(t.domain == 2);
+    let verified = result.offsets[i] == uv_wire::units(t.original_mv);
+    result.message = if verified {
+        format!("{reason}. Previous offset verified.")
+    } else {
+        format!("{reason}. Rollback unconfirmed. Restart Windows and check offsets.")
+    };
+    m.last = result;
+}
+pub fn cancel() {
+    restore(&mut MONITOR.lock().unwrap(), "Trial stopped");
+}
+pub fn trial_status(cmd: u8) -> State {
+    let mut m = MONITOR.lock().unwrap();
+    if cmd == uv_wire::CANCEL {
+        restore(&mut m, "Trial cancelled");
+    }
+    let mut state = m.last.clone();
+    if let Some(t) = &m.active {
+        state.testing = true;
+        state.message = format!(
+            "Testing CPU · {} s remaining",
+            30u64.saturating_sub(t.start.elapsed().as_secs())
+        );
+    }
+    state
+}
+fn compute() -> bool {
+    let mut n = std::hint::black_box(1u32);
+    for _ in 0..65536 {
+        n = std::hint::black_box(n.wrapping_mul(1664525).wrapping_add(1013904223));
+    }
+    n == 946405377
+}
+fn run_trial(start: Instant) {
+    // No mailbox locks during compute. One worker exists only during the trial.
+    loop {
+        let ok = compute();
+        let mut m = MONITOR.lock().unwrap();
+        if m.active.as_ref().map(|t| t.start) != Some(start) {
+            break;
+        }
+        if !ok {
+            restore(&mut m, "Calculation failed");
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            restore(&mut m, "Short check complete, stability is not guaranteed");
+            break;
+        }
+        drop(m);
+        std::thread::yield_now();
+    }
+}
+fn monitor_trial(start: Instant) {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut m = MONITOR.lock().unwrap();
+        if m.active.as_ref().map(|t| t.start) != Some(start) {
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(32)
+            || crate::lenovo::online() != Some(true)
+            || crate::conflicts::scan().is_none_or(|v| v.voltage_locked())
+        {
+            restore(&mut m, "Trial interrupted or timed out");
+            break;
+        }
+    }
+}
+fn previous_mv(baseline: i32, target: i32) -> Option<i32> {
+    let mv = (baseline as f64 / 1.024).round() as i32;
+    (uv_wire::units(mv) == Some(baseline) && baseline > target).then_some(mv)
+}
+pub fn dispatch(cmd: u8, mv: i32, baseline: i32) -> State {
+    let mut m = MONITOR.lock().unwrap();
+    if crate::service::stopping() {
+        return State::default();
+    }
+    if m.active.is_some() {
+        return m.last.clone();
+    }
+    let Some(domain) = cmd
+        .checked_sub(uv_wire::TEST)
+        .filter(|d| DOMAINS.contains(d))
+    else {
+        return request(cmd, mv, baseline);
+    };
+    let Some((target, original_mv)) =
+        uv_wire::units(mv).and_then(|target| Some((target, previous_mv(baseline, target)?)))
+    else {
+        return State {
+            message: "Test requires a lower offset and a restorable starting value.".into(),
+            ..Default::default()
+        };
+    };
+    let mut state = request(domain, mv, baseline);
+    if state.offsets[usize::from(domain == 2)] != Some(target) {
+        return state;
+    }
+    let start = Instant::now();
+    state.testing = true;
+    state.message = "Short CPU check running. Automatic rollback armed.".into();
+    m.active = Some(Trial {
+        domain,
+        original_mv,
+        target,
+        start,
+    });
+    m.last = state;
+    if std::thread::Builder::new()
+        .spawn(move || monitor_trial(start))
+        .is_err()
+        || std::thread::Builder::new()
+            .spawn(move || run_trial(start))
+            .is_err()
+    {
+        restore(&mut m, "Could not start test");
+    }
+    m.last.clone()
+}
+#[test]
+fn trial_only_starts_from_recoverable_offsets() {
+    assert!(compute());
+    assert_eq!(previous_mv(0, -5), Some(0));
+    assert_eq!(previous_mv(-51, -61), Some(-50));
+    assert_eq!(previous_mv(-51, -41), None);
+    assert_eq!(previous_mv(1, -5), None);
+    assert_eq!(previous_mv(-21, -30), None);
 }

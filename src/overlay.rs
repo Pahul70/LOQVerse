@@ -105,6 +105,12 @@ unsafe fn command_open(service: SC_HANDLE, action: u8, target: u8) -> [u8; 2] {
         return [
             if state == 2 && !marker(target).is_some_and(|p| p.exists()) {
                 3
+            } else if state == 1 {
+                match running(service) {
+                    Some(true) => 1,
+                    Some(false) => 4,
+                    None => 0,
+                }
             } else {
                 state
             },

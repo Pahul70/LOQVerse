@@ -3,12 +3,14 @@
   <Product Id="*" Name="Early Access LOQVerse 0.2" Language="1033" Version="$(var.Version)"
            Manufacturer="LOQ-Verse" UpgradeCode="2B84A5B8-B7E4-436A-98F4-C3C28F63A482">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of LOQ-Verse is installed."/>
-    <util:CloseApplication Id="CloseLOQVerse" Target="loq-verse.exe" CloseMessage="yes" EndSessionMessage="yes" ElevatedCloseMessage="yes" ElevatedEndSessionMessage="yes" RebootPrompt="no" Timeout="3" TerminateProcess="0">1</util:CloseApplication>
-    <MediaTemplate EmbedCab="yes"/>
+    <UIRef Id="WixUI_Minimal"/>
+    <UIRef Id="WixUI_ErrorProgressText"/>
+    <WixVariable Id="WixUILicenseRtf" Value="target\license.rtf"/>
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of LOQ-Verse is installed."/>
+    <util:CloseApplication Id="CloseLOQVerse" Target="loq-verse.exe" CloseMessage="yes" EndSessionMessage="yes" ElevatedCloseMessage="yes" ElevatedEndSessionMessage="yes" RebootPrompt="no" Timeout="1" TerminateProcess="0">NOT UPGRADINGPRODUCTCODE</util:CloseApplication>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="low"/>
     <Icon Id="LoqVerse.exe" SourceFile="target\release\loq-verse.exe"/>
     <Property Id="ARPPRODUCTICON" Value="LoqVerse.exe"/>
-    <Property Id="ARPNOMODIFY" Value="1"/>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramMenuFolder"/>
       <Directory Id="ProgramFiles64Folder">
@@ -96,4 +98,3 @@
     </InstallExecuteSequence>
   </Product>
 </Wix>
-
