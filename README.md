@@ -1,5 +1,11 @@
 # Early Access LOQVerse 0.2
 
+| ![Home](assets/screenshots/home.png) | ![Dashboard](assets/screenshots/dashboard.png) |
+| :---: | :---: |
+| ![Power & fans](assets/screenshots/power-fans.png) | ![Keyboard](assets/screenshots/keyboard.png) |
+| ![Battery](assets/screenshots/battery.png) | ![Display](assets/screenshots/display.png) |
+| ![Settings](assets/screenshots/settings.png) | ![CPU Undervolting](assets/screenshots/cpu-undervolting.png) |
+
 ![Four mode icons](assets/mode-icons.svg)
 
 LOQVerse is a Windows 11 x64 control center for Lenovo LOQ laptops. It started on the 15IRX9. Controls depend on the firmware and drivers each laptop exposes.
