@@ -2,7 +2,7 @@
 
 ## 1. Prepare the release
 
-Treat Early Access LOQVerse 0.1 (MSI build 0.7.1) as a hardware preview. The local package is unsigned and build-only. No test run, hardware validation, upload or signing is implied by an MSI compiling.
+Early Access 0.1 uses MSI version 0.7.1 to upgrade 0.7.0. Keep the existing install folder and service name.
 
 1. Install stable Rust for x86_64-pc-windows-msvc, Visual Studio Build Tools with Desktop development with C++, the Windows SDK, Git and [GitHub CLI](https://cli.github.com/). Use an x64 Developer PowerShell from the project root. Verify `cargo --version`, `rustc -Vv`, `Get-Command cl,link,git,gh`.
 2. Review COPYING, THIRD_PARTY.md, the fonts, the toolkit notice and dependency licenses. Confirm redistribution rights for the product photos and branding before uploading source or binaries. Replace or remove artwork you cannot distribute. Review the privileged helper and installer with another developer before a public release.
@@ -39,29 +39,11 @@ The script uses SHA-256 file and timestamp digests. It signs and verifies both E
 - Verify Home, sidebar, wallpaper, rapid Fn+Q changes, 100%, 125%, 150% scaling, maximize, tray reopen, quit, startup opt-out, idle GPU behavior, overlays, report export and backup recovery. Check idle power with GPU polling on and off.
 - Compare the Windows drive to its actual disk and compare battery telemetry against Windows. Check that unplugging clears input watts. Compare AC readings only against an identified input sensor or a calibrated external meter, allowing for adapter conversion losses. A charging rate cannot verify adapter input.
 - Record original settings. Try only supported changes on a test machine, one at a time. Check readback and restore the initial values. Verify display timeout recovery and restart requirements for graphics mode. Confirm service restoration before uninstall. Verify installing over the previous release and removing the app on a clean Windows user account. Verify the helper stops and is removed.
-- Do not describe the following as supported in this preview. Forced process termination for GPU shutdown, boot logo/EFI writes, arbitrary firmware Fn remapping, firmware-wide Fn+R exclusions, continuous brightness synchronization, localization, light theme, acrylic, alternate renderers and automatic update installation are outside the implemented set. The CLI is read-only. Fn assignments depend on supported Lenovo events. Verify each event and Smart Fn Lock restoration on the test model. Verify GPU mode readback, restart behavior and offset reset with the installed NVIDIA driver before claiming support. Integrated-only mode requests a firmware policy and does not forcibly shut down GPU applications.
+- Check Smart Fn Lock restoration, GPU mode readback, restart prompts and offset reset. Integrated-only mode requests a firmware change. It leaves running apps alone.
 
-## 4. Create a repository
+## 4. Prepare the tag
 
-Start from the source folder containing Cargo.toml. Run these commands once. Use an empty repository. If you created one on the website, skip gh repo create and add its URL with git remote add origin instead. Set your Git author identity if Git asks for it.
-
-```powershell
-gh auth login
-$owner = gh api user --jq .login
-$repo = "$owner/LOQ-Verse"
-git init -b main
-git add -- .gitignore Cargo.toml Cargo.lock build.rs src assets fonts installer third_party COPYING README.md RELEASE.md THIRD_PARTY.md demo.cmd
-git status --short
-git diff --cached --stat
-git diff --cached --check
-```
-
-After reviewing the staged contents and distribution rights, create a private repository first.
-
-```powershell
-git commit -m "Prepare LOQ-Verse Windows preview"
-gh repo create $repo --private --source . --remote origin --push
-```
+Run `gh auth login` if needed. Confirm that `git remote -v` points to Pahul70/LOQVerse and push the reviewed changes to main.
 
 ## 5. Draft the release
 

@@ -353,74 +353,142 @@ pub fn show(ui: &mut Ui, page: Page, s: Sample, settings: &mut Settings, a: Colo
     };
     let width = ui.available_width();
     ScrollArea::vertical().id_salt(section).show(ui, |ui| {
-Frame::NONE.inner_margin(26.).show(ui,|ui|{
-ui.set_width(width-62.);
-ui.spacing_mut().item_spacing=vec2(12.,7.);
-ui.visuals_mut().selection.bg_fill=a.gamma_multiply(0.4);
-ui.horizontal_wrapped(|ui|{
-ui.heading(RichText::new(section).size(32.).color(FG));
-if let Some(hw)=crate::sensors::win::IDENTITY.get(){ui.colored_label(DIM,&hw.model);}
-if !demo{ui.colored_label(if s.mode.is_some(){a}else{DIM},if s.mode.is_some(){"●  Live"}else{"○  Limited"});}
-});
-if demo{ui.weak("Demo · Hardware controls unavailable");}
-if (settings.notify||msg.contains("unconfirmed"))&&!msg.is_empty(){ui.colored_label(a,msg);}
-ui.add_space(12.);
-match page{
-Page::Dashboard=>{
-tiles(ui,s,&b,&t,a,f);
-card(ui,"Graphics",a,|ui|{
-if let Some(hw)=crate::sensors::win::IDENTITY.get(){ui.label(RichText::new(&hw.gpu).size(18.));}
-row(ui,"Performance state",val(b.pstate.map(|p|format!("P{p}")),""));
-row(ui,"Dedicated memory",val(b.vram.map(|(u,total)|format!("{:.1} / {:.1} GiB",u as f32/1073741824.,total as f32/1073741824.)),""));
-crate::graphics::selector(ui,&t.platform,a,enabled,s.online==Some(true),settings.reduced);
-if ui.checkbox(&mut settings.gpu,"Monitor NVIDIA GPU").changed(){settings.save();}
-crate::graphics::clocks(ui,&b,enabled&&settings.gpu&&settings.advanced,s.online==Some(true));
-ui.weak("Polling can keep a discrete GPU awake. Turn it off to let Windows manage idle power.");
-if !demo{ui.hyperlink_to("Graphics preferences","ms-settings:display-advancedgraphics");}
-});
-}
-Page::Battery=>battery(ui,s,&b,&t,a,f),
-Page::Display=>{if !demo{card(ui,"Display preview",a,|ui|{crate::display::show(ui,a,&b);control(ui,&t,7,"Panel overdrive",on,enabled);});}},
-Page::Keyboard=>{card(ui,"Keyboard backlight",a,|ui|{
-if t.platform.controls[3].is_some(){
-let names=["Off","Low","High","Maximum"];
-control(ui,&t,3,"White backlight",&names[..=(t.platform.white_max.clamp(1,3)as usize)],enabled);
-}else{ui.weak("No supported lighting controller reported. Try Fn + Space for firmware lighting.");}
-});},
-Page::Diagnostics=>{
-let lines=report(s,&b,&t,f);
-let text=lines.iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
-let status=Id::new("diagnostic status");
-ui.horizontal_wrapped(|ui|{
-if ui.button("Export report").clicked(){let v=export("diagnostics.txt",&text);ui.data_mut(|d|d.insert_temp(status,v));}
-if ui.button("Copy details").clicked(){ui.ctx().copy_text(text);ui.data_mut(|d|d.insert_temp(status,"Copied".to_string()));}
-if ui.button("Open folder").clicked(){crate::settings::open_folder();}
-});
-if let Some(v)=ui.data_mut(|d|d.get_temp::<String>(status)){ui.label(v);}
-card(ui,"Compatibility & readings",a,|ui|{
-Grid::new("diagnostic table").num_columns(2).striped(true).spacing(vec2(22.,10.)).max_col_width((width-140.)*0.55).show(ui,|ui|{
-for (name,v) in lines{
-ui.label(name);let missing=v=="—"||v.contains("Unavailable")||v.contains("unavailable")||v.starts_with("No verified");ui.colored_label(if missing{Color32::from_rgb(240,182,91)}else{FG},if missing&&v=="—"{"Unavailable".into()}else{v});ui.end_row();}
-});});
-card(ui,"Power sources",a,|ui|{
-ui.weak("Only an explicit input reading is used for charger watts. These other power channels are shown for identification.");
-for (n,w) in &b.power{row(ui,n,format!("{w:.1} W"));}
-if b.power.is_empty(){ui.label("No shared readings. Enable Shared Memory Support in HWiNFO Sensors if available.");}
-});
-}
-_=>{}
-}
-if matches!(page,Page::Dashboard|Page::Battery){
-card(ui,if page==Page::Battery{"Charging & startup"}else{"Other"},a,|ui|{
-control(ui,&t,0,"Battery mode",&["Normal","Conservation","Rapid charge"],enabled&&b.percent.is_some());
-control(ui,&t,1,"Overnight charging",on,enabled&&b.percent.is_some());
-control(ui,&t,2,"Always on USB",&["Off","While asleep","Always"],enabled);
-control(ui,&t,5,"Instant boot on AC",on,enabled);
-control(ui,&t,6,"Instant boot on USB-C",on,enabled);
-control(ui,&t,4,"Flip to start",on,enabled);
-if t.platform.controls[..7].iter().enumerate().all(|(i,v)|i==3||v.is_none()){ui.weak("No compatible charging or startup controls reported.");}
-if !demo{ui.hyperlink_to("Windows power & battery","ms-settings:powersleep");}
-});}
-});
-});
+        Frame::NONE.inner_margin(26.).show(ui, |ui| {
+            ui.set_width(width - 62.);
+            ui.spacing_mut().item_spacing = vec2(12., 7.);
+            ui.visuals_mut().selection.bg_fill = a.gamma_multiply(0.4);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(RichText::new(section).size(32.).color(FG));
+                if let Some(hw) = crate::sensors::win::IDENTITY.get() {
+                    ui.colored_label(DIM, &hw.model);
+                }
+                if !demo {
+                    ui.colored_label(if s.mode.is_some() { a } else { DIM }, if s.mode.is_some() { "●  Live" } else { "○  Limited" });
+                }
+            });
+            if demo {
+                ui.weak("Demo · Hardware controls unavailable");
+            }
+            if (settings.notify || msg.contains("unconfirmed")) && !msg.is_empty() {
+                ui.colored_label(a, msg);
+            }
+            ui.add_space(12.);
+            match page {
+                Page::Dashboard => {
+                    tiles(ui, s, &b, &t, a, f);
+                    card(ui, "Graphics", a, |ui| {
+                        if let Some(hw) = crate::sensors::win::IDENTITY.get() {
+                            ui.label(RichText::new(&hw.gpu).size(18.));
+                        }
+                        row(ui, "Performance state", val(b.pstate.map(|p| format!("P{p}")), ""));
+
+                        row(
+                            ui,
+                            "Dedicated memory",
+                            val(b.vram.map(|(u, total)| format!("{:.1} / {:.1} GiB", u as f32 / 1073741824., total as f32 / 1073741824.)), ""),
+                        );
+
+                        crate::graphics::selector(ui, &t.platform, a, enabled, s.online == Some(true), settings.reduced);
+
+                        if ui.checkbox(&mut settings.gpu, "Monitor NVIDIA GPU").changed() {
+                            settings.save();
+                        }
+                        crate::graphics::clocks(ui, &b, enabled && settings.gpu && settings.advanced, s.online == Some(true));
+
+                        ui.weak("Polling can keep a discrete GPU awake. Turn it off to let Windows manage idle power.");
+
+                        if !demo {
+                            ui.hyperlink_to("Graphics preferences", "ms-settings:display-advancedgraphics");
+                        }
+                    });
+                }
+                Page::Battery => battery(ui, s, &b, &t, a, f),
+                Page::Display => {
+                    if !demo {
+                        card(ui, "Display preview", a, |ui| {
+                            crate::display::show(ui, a, &b);
+                            control(ui, &t, 7, "Panel overdrive", on, enabled);
+                        });
+                    }
+                }
+                Page::Keyboard => {
+                    card(ui, "Keyboard backlight", a, |ui| {
+                        if t.platform.controls[3].is_some() {
+                            let names = ["Off", "Low", "High", "Maximum"];
+                            control(ui, &t, 3, "White backlight", &names[..=(t.platform.white_max.clamp(1, 3) as usize)], enabled);
+                        } else {
+                            ui.weak("No supported lighting controller reported. Try Fn + Space for firmware lighting.");
+                        }
+                    });
+                }
+                Page::Diagnostics => {
+                    let lines = report(s, &b, &t, f);
+                    let text = lines.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+
+                    let status = Id::new("diagnostic status");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Export report").clicked() {
+                            let v = export("diagnostics.txt", &text);
+                            ui.data_mut(|d| d.insert_temp(status, v));
+                        }
+                        if ui.button("Copy details").clicked() {
+                            ui.ctx().copy_text(text);
+                            ui.data_mut(|d| d.insert_temp(status, "Copied".to_string()));
+                        }
+                        if ui.button("Open folder").clicked() {
+                            crate::settings::open_folder();
+                        }
+                    });
+                    if let Some(v) = ui.data_mut(|d| d.get_temp::<String>(status)) {
+                        ui.label(v);
+                    }
+                    card(ui, "Compatibility & readings", a, |ui| {
+                        Grid::new("diagnostic table")
+                            .num_columns(2)
+                            .striped(true)
+                            .spacing(vec2(22., 10.))
+                            .max_col_width((width - 140.) * 0.55)
+                            .show(ui, |ui| {
+                                for (name, v) in lines {
+                                    ui.label(name);
+                                    let missing = v == "—" || v.contains("Unavailable") || v.contains("unavailable") || v.starts_with("No verified");
+                                    ui.colored_label(if missing { Color32::from_rgb(240, 182, 91) } else { FG }, if missing && v == "—" { "Unavailable".into() } else { v });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    card(ui, "Power sources", a, |ui| {
+                        ui.weak("Only an explicit input reading is used for charger watts. These other power channels are shown for identification.");
+
+                        for (n, w) in &b.power {
+                            row(ui, n, format!("{w:.1} W"));
+                        }
+                        if b.power.is_empty() {
+                            ui.label("No shared readings. Enable Shared Memory Support in HWiNFO Sensors if available.");
+                        }
+                    });
+                }
+                _ => {}
+            }
+            if matches!(page, Page::Dashboard | Page::Battery) {
+                card(ui, if page == Page::Battery { "Charging & startup" } else { "Other" }, a, |ui| {
+                    control(ui, &t, 0, "Battery mode", &["Normal", "Conservation", "Rapid charge"], enabled && b.percent.is_some());
+
+                    control(ui, &t, 1, "Overnight charging", on, enabled && b.percent.is_some());
+
+                    control(ui, &t, 2, "Always on USB", &["Off", "While asleep", "Always"], enabled);
+
+                    control(ui, &t, 5, "Instant boot on AC", on, enabled);
+                    control(ui, &t, 6, "Instant boot on USB-C", on, enabled);
+                    control(ui, &t, 4, "Flip to start", on, enabled);
+                    if t.platform.controls[..7].iter().enumerate().all(|(i, v)| i == 3 || v.is_none()) {
+                        ui.weak("No compatible charging or startup controls reported.");
+                    }
+                    if !demo {
+                        ui.hyperlink_to("Windows power & battery", "ms-settings:powersleep");
+                    }
+                });
+            }
+        });
+    });
 }

@@ -2,11 +2,9 @@
 
 ![Four mode icons](assets/mode-icons.svg)
 
-Windows Installer and Cargo use build 0.7.1 so this preview can upgrade the earlier 0.7.0 package. The existing Program Files folder, settings location and helper service name are retained.
+LOQVerse is a Windows 11 x64 control center for Lenovo LOQ laptops. It started on the 15IRX9. Controls depend on the firmware and drivers each laptop exposes.
 
-An independent Rust dashboard for Lenovo LOQ laptops on Windows 11 x64. Originally developed on a LOQ 15IRX9. Other generations are experimental. The dashboard reads the model, processor, graphics and Windows drive from the current computer. The laptop illustration is representative. Demo mode uses sample hardware.
-
-**This is a build-only preview.** See [RELEASE.md](RELEASE.md) for the hardware checklist, signing and GitHub publishing instructions. See [THIRD_PARTY.md](THIRD_PARTY.md) for attributions.
+This early access build hasn't been tested on hardware. See the [release checklist](RELEASE.md) and [credits](THIRD_PARTY.md).
 
 ## Install
 
@@ -18,9 +16,9 @@ The installer places both executables and font licenses in Program Files. It reg
 
 ## Navigation
 
-The permanent sidebar opens Home, Keyboard, Power & fans, Dashboard, Display, Battery, Diagnostics and Settings. Home retains the central animated ring, thermal modes, individual readings and sample history, with the supplied transparent LOQ photo, the current desktop wallpaper on its screen and a reflection. The Keyboard view previews four-zone lighting, firmware and software effects, local presets and custom sequences. Select Apply lighting to send an effect. F11 toggles fullscreen. Sampling continues while the preview is open.
+Home shows live readings and a minute of history at the default refresh rate. Select a thermal mode below the ring. Press F11 for fullscreen.
 
-Settings saves your choice to show a small LOQ-Verse desktop popup on mode changes, show the Windows wallpaper on the laptop image, and keep the dashboard above other windows. It also offers a separate, reversible option to disable the Lenovo Fn and function keys service after an explicit confirmation. Disabling that service may affect Fn shortcuts. The installer restores the service on uninstall if LOQ-Verse disabled it.
+Keyboard offers effects, presets and custom sequences on compatible RGB keyboards. Preview a pattern, then select **Apply lighting** to send it to the keyboard.
 
 ### Device pages
 
@@ -94,8 +92,4 @@ For a manual installed test, record the current mode on AC, select another mode,
 ## References
 
 The [Lenovo Legion Toolkit sensor controller](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Controllers/Sensors/SensorsController.cs) and [mode feature](https://github.com/LenovoLegionToolkit-Team/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Features/PowerModeFeature.cs) informed the Lenovo WMI integration. See Microsoft's [Windows power meter documentation](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/powermeterprov/win32-powermeter) for meter types. Manrope and Space Grotesk licenses are included in `fonts`.
-
-
-
-The installer includes four mode-colored system icon sets. Power & fans shows two firmware-scaled fan gauges and mode-colored controls. An optional confirmation can disable Lenovo Hotkeys on this laptop. It may affect Fn shortcuts. Restore it from Settings. Uninstall restores it if LOQ-Verse disabled it.
 

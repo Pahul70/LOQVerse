@@ -110,7 +110,20 @@ pub fn check(s: &Settings, manual: bool) {
     let repo = s.repo.clone();
     let channel = s.channel;
     std::thread::spawn(move || {
-        let result=hidden(r"WindowsPowerShell\v1.0\powershell.exe").env("LOQ_RELEASE_REPO",&repo).args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; $r=Invoke-RestMethod -TimeoutSec 12 -Uri ("https://api.github.com/repos/"+$env:LOQ_RELEASE_REPO+"/releases") -Headers @{'User-Agent'='LOQ-Verse'}; foreach($v in $r){if(!$v.draft){Write-Output ("{0} {1}" -f $v.prerelease,$v.tag_name)}}"#]).output();
+        const RELEASES: &str = r#"
+$ErrorActionPreference = 'Stop'
+$url = "https://api.github.com/repos/" + $env:LOQ_RELEASE_REPO + "/releases"
+$releases = Invoke-RestMethod -TimeoutSec 12 -Uri $url -Headers @{'User-Agent'='LOQ-Verse'}
+foreach ($release in $releases) {
+    if (!$release.draft) {
+        Write-Output ("{0} {1}" -f $release.prerelease, $release.tag_name)
+    }
+}
+"#;
+        let result = hidden(r"WindowsPowerShell\v1.0\powershell.exe")
+            .env("LOQ_RELEASE_REPO", &repo)
+            .args(["-NoProfile", "-NonInteractive", "-Command", RELEASES])
+            .output();
         let message = match result {
             Ok(o) if o.status.success() => {
                 let _ = std::fs::write(path, b"");

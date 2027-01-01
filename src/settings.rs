@@ -216,254 +216,196 @@ impl Settings {
                 section(ui, "Windows");
                 #[cfg(windows)]
                 if !preview {
-                    changed |= toggle(
-                        ui,
-                        "Start with Windows",
-                        "Launch when you sign in.",
-                        &mut self.startup,
-                        accent,
-                    );
-                    changed |= toggle(
-                        ui,
-                        "Close to system tray",
-                        "Keep hotkeys active. Right-click the tray icon to quit.",
-                        &mut self.close_to_tray,
-                        accent,
-                    );
+                    changed |= toggle(ui, "Start with Windows", "Launch when you sign in.", &mut self.startup, accent);
+                    changed |= toggle(ui, "Close to system tray", "Keep hotkeys active. Right-click the tray icon to quit.", &mut self.close_to_tray, accent);
                 }
-                changed |= toggle(
-                    ui,
-                    "Always on top",
-                    "Keep the dashboard above other windows.",
-                    &mut self.always_on_top,
-                    accent,
-                );
+                changed |= toggle(ui, "Always on top", "Keep the dashboard above other windows.", &mut self.always_on_top, accent);
                 macro_rules! switch {
                     ($k:ident,$label:expr,$help:expr) => {
                         changed |= toggle(ui, $label, $help, &mut self.$k, accent)
                     };
                 }
-                switch!(
-                    start_minimized,
-                    "Start minimized",
-                    "Open in the tray at Windows sign-in."
-                );
-                switch!(
-                    minimize,
-                    "Minimize to tray",
-                    "Hide the window when you press minimize."
-                );
+                switch!(start_minimized, "Start minimized", "Open in the tray at Windows sign-in.");
+                switch!(minimize, "Minimize to tray", "Hide the window when you press minimize.");
                 switch!(lock, "Lock window size", "Prevent resizing until unlocked.");
-                switch!(
-                    position,
-                    "Remember window position",
-                    "Restore the last visible location on launch."
-                );
-                switch!(
-                    dashboard,
-                    "Start on Dashboard",
-                    "Open the detailed hardware view at launch."
-                );
+                switch!(position, "Remember window position", "Restore the last visible location on launch.");
+                switch!(dashboard, "Start on Dashboard", "Open the detailed hardware view at launch.");
                 if !preview {
-                    switch!(
-                        remember,
-                        "Restore last mode",
-                        "Reapply the last confirmed mode on launch when power allows."
-                    );
+                    switch!(remember, "Restore last mode", "Reapply the last confirmed mode on launch when power allows.");
                 }
-                switch!(
-                    notify,
-                    "Command notifications",
-                    "Show firmware confirmations on the controls page."
-                );
+                switch!(notify, "Command notifications", "Show firmware confirmations on the controls page.");
                 section(ui, "Appearance");
-                switch!(
-                    compact,
-                    "Compact layout",
-                    "Fit more controls on smaller screens."
-                );
-                switch!(
-                    reduced,
-                    "Reduced motion",
-                    "Skip the ring and keyboard transitions."
-                );
-                switch!(
-                    custom,
-                    "Custom interface accent",
-                    "Leave off to follow the active power mode."
-                );
+                switch!(compact, "Compact layout", "Fit more controls on smaller screens.");
+                switch!(reduced, "Reduced motion", "Skip the ring and keyboard transitions.");
+                switch!(custom, "Custom interface accent", "Leave off to follow the active power mode.");
                 if self.custom {
                     changed |= ui.color_edit_button_srgb(&mut self.color).changed();
                 }
-                ui.horizontal_wrapped(|ui|{ui.label("Backdrop");for(i,title)in ["Mode glow","Desktop","Custom image","Black"].into_iter().enumerate(){changed|=ui.selectable_value(&mut self.backdrop,i as u8,title).changed();}});
-if self.backdrop==2{
-let id=Id::new("wall path");
-let mut path=ui.data_mut(|d|d.get_temp::<String>(id)).unwrap_or_else(||self.wall.clone());
-ui.horizontal_wrapped(|ui|{ui.add(TextEdit::singleline(&mut path).hint_text("Local PNG or JPEG path"));if ui.button("Set image").clicked(){
-let name=path.trim().trim_matches('"');
-if crate::chassis::background_image(ui.ctx(),Some(name)).is_some(){self.wall=name.to_owned();changed=true;self.message.clear();}else{self.message="Choose a local PNG or JPEG under 24 MB.".into();}}
-if ui.button("Clear").clicked(){path.clear();self.wall.clear();self.backdrop=0;changed=true;}});
-ui.data_mut(|d|d.insert_temp(id,path));
-if self.message.starts_with("Choose"){ui.weak(&self.message);}
-}
-ui.weak("English    /    Dark    /    OpenGL");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Backdrop");
+                    for (i, title) in ["Mode glow", "Desktop", "Custom image", "Black"].into_iter().enumerate() {
+                        changed |= ui.selectable_value(&mut self.backdrop, i as u8, title).changed();
+                    }
+                });
 
-                changed |= toggle(
-                    ui,
-                    "Desktop wallpaper",
-                    "Show your Windows wallpaper on the laptop display.",
-                    &mut self.laptop_wallpaper,
-                    accent,
-                );
-                changed |= toggle(
-                    ui,
-                    "Mode and hotkey icons",
-                    "Show a floating icon in the active mode color.",
-                    &mut self.mode_popup,
-                    accent,
-                );
+                if self.backdrop == 2 {
+                    let id = Id::new("wall path");
+                    let mut path = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| self.wall.clone());
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(TextEdit::singleline(&mut path).hint_text("Local PNG or JPEG path"));
+                        if ui.button("Set image").clicked() {
+                            let name = path.trim().trim_matches('"');
+                            if crate::chassis::background_image(ui.ctx(), Some(name)).is_some() {
+                                self.wall = name.to_owned();
+                                changed = true;
+                                self.message.clear();
+                            } else {
+                                self.message = "Choose a local PNG or JPEG under 24 MB.".into();
+                            }
+                        }
+                        if ui.button("Clear").clicked() {
+                            path.clear();
+                            self.wall.clear();
+                            self.backdrop = 0;
+                            changed = true;
+                        }
+                    });
+
+                    ui.data_mut(|d| d.insert_temp(id, path));
+                    if self.message.starts_with("Choose") {
+                        ui.weak(&self.message);
+                    }
+                }
+                ui.weak("English    /    Dark    /    OpenGL");
+
+                changed |= toggle(ui, "Desktop wallpaper", "Show your Windows wallpaper on the laptop display.", &mut self.laptop_wallpaper, accent);
+                changed |= toggle(ui, "Mode and hotkey icons", "Show a floating icon in the active mode color.", &mut self.mode_popup, accent);
                 #[cfg(windows)]
                 if !preview {
                     if let Some(hw) = crate::sensors::win::IDENTITY.get() {
                         section(ui, "Detected hardware");
-                        Grid::new("device-details")
-                            .spacing(vec2(24., 8.))
-                            .show(ui, |ui| {
-                                for (label, value) in [
-                                    ("Model", &hw.model),
-                                    ("Processor", &hw.cpu),
-                                    ("Graphics", &hw.gpu),
-                                    ("System drive", &hw.drive),
-                                ] {
-                                    ui.colored_label(super::DIM, label);
-                                    ui.label(value);
-                                    ui.end_row();
-                                }
-                            });
+                        Grid::new("device-details").spacing(vec2(24., 8.)).show(ui, |ui| {
+                            for (label, value) in [("Model", &hw.model), ("Processor", &hw.cpu), ("Graphics", &hw.gpu), ("System drive", &hw.drive)] {
+                                ui.colored_label(super::DIM, label);
+                                ui.label(value);
+                                ui.end_row();
+                            }
+                        });
                     }
                 }
-                if !preview{
-section(ui,"Smart keys & notifications");
-ui.horizontal_wrapped(|ui|{
-ui.weak("Preview mode icons");
-for (i,name) in ["Quiet","Balanced","Performance","Custom"].into_iter().enumerate(){
-if ui.button(name).clicked(){crate::popup::preview(i);}
-}
-});changed|=crate::shortcuts::show(ui,self);
-let names=["Mode","Lock","Camera","Keyboard","Microphone","Airplane","Brightness","Touchpad","60 Hz","144 Hz"];
-ui.horizontal_wrapped(|ui|{for (i,n) in names.iter().enumerate(){let mut on=self.icon_mask&(1<<i)!=0;if ui.checkbox(&mut on,*n).changed(){self.icon_mask^=1<<i;changed=true;}}});
-let last=crate::popup::LAST.load(std::sync::atomic::Ordering::Relaxed);
-let code=crate::osd::KEY.load(std::sync::atomic::Ordering::Relaxed);
-ui.weak(format!("Last event   {}    /    Lenovo utility code   {}",names.get(match last{60=>8,144=>9,i=>i as usize}).unwrap_or(&"—"),if code==0{"—".into()}else{code.to_string()}));
-}
-section(ui, "Lenovo software");
+                if !preview {
+                    section(ui, "Smart keys & notifications");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Preview mode icons");
+                        for (i, name) in ["Quiet", "Balanced", "Performance", "Custom"].into_iter().enumerate() {
+                            if ui.button(name).clicked() {
+                                crate::popup::preview(i);
+                            }
+                        }
+                    });
+                    changed |= crate::shortcuts::show(ui, self);
+                    let names = ["Mode", "Lock", "Camera", "Keyboard", "Microphone", "Airplane", "Brightness", "Touchpad", "60 Hz", "144 Hz"];
+
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            let mut on = self.icon_mask & (1 << i) != 0;
+                            if ui.checkbox(&mut on, *n).changed() {
+                                self.icon_mask ^= 1 << i;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    let last = crate::popup::LAST.load(std::sync::atomic::Ordering::Relaxed);
+
+                    let code = crate::osd::KEY.load(std::sync::atomic::Ordering::Relaxed);
+
+                    ui.weak(format!(
+                        "Last event   {}    /    Lenovo utility code   {}",
+                        names
+                            .get(match last {
+                                60 => 8,
+                                144 => 9,
+                                i => i as usize,
+                            })
+                            .unwrap_or(&"—"),
+                        if code == 0 { "—".into() } else { code.to_string() }
+                    ));
+                }
+                section(ui, "Lenovo software");
                 if preview {
                     ui.weak("Available in the installed app.");
                 } else {
                     crate::tuning::overlay_control(ui, false);
                 }
                 section(ui, "Monitoring");
-                switch!(
-                    advanced,
-                    "Detailed sensors",
-                    "Read extra clocks, battery details and temperatures on demand."
-                );
+                switch!(advanced, "Detailed sensors", "Read extra clocks, battery details and temperatures on demand.");
                 switch!(gpu, "Monitor NVIDIA GPU", "Disable to reduce GPU wake-ups.");
-                switch!(
-                    osd,
-                    "Floating sensor display",
-                    "Drag the panel to move it. Hides with the main window."
-                );
-if self.osd{
-ui.horizontal_wrapped(|ui|{ui.label("Game detection");for (i,label) in ["Always show","Fullscreen","Process list"].into_iter().enumerate(){changed|=ui.selectable_value(&mut self.game_mode,i as u8,label).changed();}});
-if self.game_mode==2{changed|=ui.add(TextEdit::singleline(&mut self.games).hint_text("game.exe, another.exe").char_limit(512)).changed();}
-}
+                switch!(osd, "Floating sensor display", "Drag the panel to move it. Hides with the main window.");
+                if self.osd {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Game detection");
+                        for (i, label) in ["Always show", "Fullscreen", "Process list"].into_iter().enumerate() {
+                            changed |= ui.selectable_value(&mut self.game_mode, i as u8, label).changed();
+                        }
+                    });
+
+                    if self.game_mode == 2 {
+                        changed |= ui.add(TextEdit::singleline(&mut self.games).hint_text("game.exe, another.exe").char_limit(512)).changed();
+                    }
+                }
                 ui.add_space(8.);
-                for (label, v) in [
-                    ("Sensor interval", &mut self.interval),
-                    ("Graph interval", &mut self.graph),
-                ] {
+                for (label, v) in [("Sensor interval", &mut self.interval), ("Graph interval", &mut self.graph)] {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(label);
                         for n in [1, 2, 3, 5] {
-                            changed |= ui
-                                .selectable_value(
-                                    v,
-                                    n,
-                                    if label.starts_with("Graph") {
-                                        format!("{}× sensors", n)
-                                    } else {
-                                        format!("{n} s")
-                                    },
-                                )
-                                .changed();
+                            changed |= ui.selectable_value(v, n, if label.starts_with("Graph") { format!("{}× sensors", n) } else { format!("{n} s") }).changed();
                         }
                     });
                 }
                 ui.horizontal(|ui| {
                     ui.label("Temperature");
-                    changed |= ui
-                        .selectable_value(&mut self.fahrenheit, false, "°C")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut self.fahrenheit, true, "°F")
-                        .changed();
+                    changed |= ui.selectable_value(&mut self.fahrenheit, false, "°C").changed();
+                    changed |= ui.selectable_value(&mut self.fahrenheit, true, "°F").changed();
                 });
                 if !preview {
                     section(ui, "Power & smart keys");
                     let (snap, busy, msg) = crate::tuning::current();
-                    crate::panels::control(
-                        ui,
-                        &snap,
-                        8,
-                        "Include Custom in Fn + Q",
-                        &["Off", "On"],
-                        !busy,
-                    );
+                    crate::panels::control(ui, &snap, 8, "Include Custom in Fn + Q", &["Off", "On"], !busy);
                     if !msg.is_empty() {
                         ui.weak(msg);
                     }
-                    switch!(
-                        sync,
-                        "Sync Windows power plans",
-                        "Choose a plan for each confirmed Lenovo mode."
-                    );
+                    switch!(sync, "Sync Windows power plans", "Choose a plan for each confirmed Lenovo mode.");
                     if self.sync {
                         changed |= crate::updates::plans(ui, &mut self.plans);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Power options").clicked() {
-                            let _ = std::process::Command::new("control.exe")
-                                .arg("powercfg.cpl")
-                                .spawn();
+                            let _ = std::process::Command::new("control.exe").arg("powercfg.cpl").spawn();
                         }
                         ui.hyperlink_to("Power & sleep", "ms-settings:powersleep");
                         ui.hyperlink_to("Display", "ms-settings:display");
                     });
                     section(ui, "Integrations");
-                    switch!(
-                        share,
-                        "Share with HWiNFO64",
-                        "Publish fan speeds and battery temperature while the window is open."
-                    );
-                    switch!(
-                        cli,
-                        "Command line",
-                        "Allow --status to export a local sensor report while running."
-                    );
+                    switch!(share, "Share with HWiNFO64", "Publish fan speeds and battery temperature while the window is open.");
+                    switch!(cli, "Command line", "Allow --status to export a local sensor report while running.");
                     if self.cli {
                         ui.monospace("loq-verse.exe --status");
-ui.horizontal_wrapped(|ui|{if ui.button("Add to user PATH").clicked(){self.message=crate::updates::cli_path(true);}
-if ui.button("Remove from PATH").clicked(){self.message=crate::updates::cli_path(false);}});
-ui.weak("Only the installed LOQ-Verse directory is changed. Open a new terminal afterward.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Add to user PATH").clicked() {
+                                self.message = crate::updates::cli_path(true);
+                            }
+                            if ui.button("Remove from PATH").clicked() {
+                                self.message = crate::updates::cli_path(false);
+                            }
+                        });
+
+                        ui.weak("Only the installed LOQ-Verse directory is changed. Open a new terminal afterward.");
                     }
                 }
                 section(ui, "Diagnostics");
-                switch!(
-                    logging,
-                    "Local logging",
-                    "Keep a rolling log of sensor and command events."
-                );
+                switch!(logging, "Local logging", "Keep a rolling log of sensor and command events.");
                 if self.logging {
                     switch!(debug, "Debug logging", "Include readings at each refresh.");
                 }
@@ -473,16 +415,10 @@ ui.weak("Only the installed LOQ-Verse directory is changed. Open a new terminal 
                         open_folder();
                     }
                     if ui.button("Export settings").clicked() {
-                        self.message = crate::panels::export(
-                            "preferences.json",
-                            &serde_json::to_string_pretty(self).unwrap_or_default(),
-                        );
+                        self.message = crate::panels::export("preferences.json", &serde_json::to_string_pretty(self).unwrap_or_default());
                     }
                     if ui.button("Back up").clicked() {
-                        self.message = crate::panels::export(
-                            "backup.json",
-                            &serde_json::to_string_pretty(self).unwrap_or_default(),
-                        );
+                        self.message = crate::panels::export("backup.json", &serde_json::to_string_pretty(self).unwrap_or_default());
                     }
                     for (i, title) in ["Restore backup", "Reset to defaults"].iter().enumerate() {
                         if ui.button(*title).clicked() {

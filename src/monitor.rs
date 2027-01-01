@@ -69,16 +69,31 @@ impl Monitor {
         let root = com.and_then(|c| WMIConnection::with_namespace_path(r"ROOT\WMI", c.into()).ok());
         let _ = RGB.set(crate::lighting::Controller::open().is_some());
         let mut last = Stats::default();
-        for (name,query,keys) in [
-("Windows","SELECT Caption,Version,BuildNumber FROM Win32_OperatingSystem",&["Caption","Version","BuildNumber"][..]),
-("Board","SELECT Manufacturer,Product FROM Win32_BaseBoard",&["Manufacturer","Product"]),
-("BIOS","SELECT SMBIOSBIOSVersion FROM Win32_BIOS",&["SMBIOSBIOSVersion"]),
-("Graphics","SELECT Name,DriverVersion FROM Win32_VideoController",&["Name","DriverVersion"]),
-("Service","SELECT Name,State FROM Win32_Service WHERE Name='ImControllerService' OR Name='LenovoVantageService' OR Name='LenovoFnAndFunctionKeys' OR Name='LoqVerseHelper'",&["Name","State"]),
-("Memory","SELECT Manufacturer,ConfiguredClockSpeed FROM Win32_PhysicalMemory",&["Manufacturer","ConfiguredClockSpeed"]),
-]{
-for row in rows(&win,query){let value=keys.iter().filter_map(|k|row.get(*k)).filter(|v|!v.is_null()).map(|v|v.to_string().trim_matches('"').to_owned()).collect::<Vec<_>>().join("  ·  ");if !value.is_empty(){last.inventory.push((name.into(),value));}}
-}
+        for (name, query, keys) in [
+            ("Windows", "SELECT Caption,Version,BuildNumber FROM Win32_OperatingSystem", &["Caption", "Version", "BuildNumber"][..]),
+            ("Board", "SELECT Manufacturer,Product FROM Win32_BaseBoard", &["Manufacturer", "Product"]),
+            ("BIOS", "SELECT SMBIOSBIOSVersion FROM Win32_BIOS", &["SMBIOSBIOSVersion"]),
+            ("Graphics", "SELECT Name,DriverVersion FROM Win32_VideoController", &["Name", "DriverVersion"]),
+            (
+                "Service",
+                "SELECT Name,State FROM Win32_Service WHERE Name='ImControllerService' OR Name='LenovoVantageService' OR Name='LenovoFnAndFunctionKeys' OR Name='LoqVerseHelper'",
+                &["Name", "State"],
+            ),
+            ("Memory", "SELECT Manufacturer,ConfiguredClockSpeed FROM Win32_PhysicalMemory", &["Manufacturer", "ConfiguredClockSpeed"]),
+        ] {
+            for row in rows(&win, query) {
+                let value = keys
+                    .iter()
+                    .filter_map(|k| row.get(*k))
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                if !value.is_empty() {
+                    last.inventory.push((name.into(), value));
+                }
+            }
+        }
         Self {
             win,
             root,
@@ -110,7 +125,7 @@ for row in rows(&win,query){let value=keys.iter().filter_map(|k|row.get(*k)).fil
         stats.high = self.last.high;
         stats.inventory = self.last.inventory.clone();
         if ADVANCED.load(Relaxed) {
-            let battery=rows(&self.root,"SELECT Active,RemainingCapacity,ChargeRate,DischargeRate,Voltage FROM BatteryStatus WHERE Active=TRUE");
+            let battery = rows(&self.root, "SELECT Active,RemainingCapacity,ChargeRate,DischargeRate,Voltage FROM BatteryStatus WHERE Active=TRUE");
             if let [r] = battery.as_slice() {
                 stats.volts = num(r, "Voltage")
                     .filter(|v| *v > 0)
